@@ -32,8 +32,6 @@ static void check(BOOL ok, NSString *name)
 }
 static void run(NSString *argument, int expected)
 {
-    fprintf(stderr, "RUN: %s\n", argument.UTF8String);
-    fflush(stderr);
     NSTask *task = [NSTask new];
     task.executableURL = [NSURL fileURLWithPath:NSProcessInfo.processInfo.arguments[0]];
     task.arguments = @[argument];
@@ -48,7 +46,7 @@ int main(int argc, const char *argv[])
         if (argc > 1) {
             mode = @(argv[1]);
             fsid_t fsid = {{1, 2}};
-            NSArray *found = wq_scan_children(fsid, 1, 65536, @[@"/checkpoint-root"], nil, QOS_CLASS_UTILITY, NO,
+            NSArray *found = wq_scan_children(fsid, 1, 65536, @[@"/checkpoint-root"], nil, QOS_CLASS_UTILITY, YES,
                 ^(int64_t __unused done, int64_t __unused total, const NSUInteger *__unused counts) {
                     if ([mode hasSuffix:@"crash"]) _exit(25);
                 }, nil);
