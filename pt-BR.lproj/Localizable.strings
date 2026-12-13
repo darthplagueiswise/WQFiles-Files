@@ -1312,3 +1312,13 @@
 "Show at the Top" = "Mostrar no topo";
 "App containers" = "Contêineres de apps";
 "App extension containers" = "Contêineres de extensões de apps";
+
+"%@%@%@" = "%@%@%@";
+"Previous Page" = "Página anterior";
+"Next Page" = "Próxima página";
+"No readable UTF-8 in this page" = "Nenhum texto UTF-8 legível nesta página";
+"Empty file" = "Arquivo vazio";
+"0x0 – 0x%llX" = "0x0 – 0x%llX";
+"Copy Encoded Value" = "Copiar valor codificado";
+"Open as Text" = "Abrir como texto";
+"Font Size" = "Tamanho da fonte";

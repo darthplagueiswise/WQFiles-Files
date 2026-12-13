@@ -105,8 +105,14 @@ static NSArray *wq_language_rules(NSString *language, NSRegularExpressionOptions
         ];
     }
     if ([language isEqualToString:@"css"]) {
+        // Treat the URL as one token so selector and number rules never scan
+        // its payload. Atomic runs also keep large unquoted data URLs linear.
+        NSString *url = [NSString stringWithFormat:
+            @"(?<![\\w-])(?i:url)\\([ \\t\\r\\n\\f]*(?:%@|%@|(?>[^()\"'\\\\\\s]*)(?>(?:\\\\[^\\r\\n](?>[^()\"'\\\\\\s]*))*))[ \\t\\r\\n\\f]*\\)",
+            kDQ, kSQ];
         return @[
             @[@(WQSyntaxComment), @"/\\*[\\s\\S]*?(?:\\*/|$(?![\\s\\S]))"],
+            @[@(WQSyntaxString), url],
             @[@(WQSyntaxString), [NSString stringWithFormat:@"%@|%@", kDQ, kSQ]],
             @[@(WQSyntaxPreprocessor), @"@[\\w-]+"],
             // Possessive names and a bounded look-ahead for "{": an unquoted

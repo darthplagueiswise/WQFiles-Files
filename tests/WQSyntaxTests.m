@@ -90,6 +90,10 @@ static void TestTokens(void)
     CHECK(KindAt(css, @"css", @"#fff") == WQSyntaxNumber);
     CHECK(KindAt(css, @"css", @"body") == WQSyntaxTag);
     CHECK(KindAt(css, @"css", @".x") == WQSyntaxTag);
+    NSString *urls = @"a { background: URL( 'a(b).png' ); mask: url(a\\)b.svg); color: #fff; }";
+    CHECK(KindAt(urls, @"css", @"a(b).png") == WQSyntaxString);
+    CHECK(KindAt(urls, @"css", @"a\\)b.svg") == WQSyntaxString);
+    CHECK(KindAt(urls, @"css", @"#fff") == WQSyntaxNumber);
     // A class or id written onto a name keeps its "." or "#".
     NSString *compound = @"div.foo, li#main, .a.b { color: red; }";
     CHECK(KindAt(compound, @"css", @"div") == WQSyntaxTag);

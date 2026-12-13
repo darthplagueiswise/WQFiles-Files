@@ -33,4 +33,12 @@ static inline NSData *WQUTF8Prefix(NSData *data, NSUInteger limit)
     return [cut subdataWithRange:NSMakeRange(0, WQUTF8CompletePrefixLength(cut))];
 }
 
+// Identifiers such as ios_feature are searched as entered, including punctuation.
+static inline NSRange WQEditorMatchRange(NSString *_Nullable text, NSString *_Nullable query, NSRange range)
+{
+    if (!text || !query.length || range.location > text.length || range.length > text.length - range.location)
+        return NSMakeRange(NSNotFound, 0);
+    return [text rangeOfString:query options:NSCaseInsensitiveSearch | NSDiacriticInsensitiveSearch range:range];
+}
+
 NS_ASSUME_NONNULL_END

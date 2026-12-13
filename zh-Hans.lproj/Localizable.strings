@@ -1312,3 +1312,13 @@
 "Show at the Top" = "显示在顶部";
 "App containers" = "App 容器";
 "App extension containers" = "App 扩展容器";
+
+"%@%@%@" = "%@%@%@";
+"Previous Page" = "上一页";
+"Next Page" = "下一页";
+"No readable UTF-8 in this page" = "此页没有可读的 UTF-8 文本";
+"Empty file" = "空文件";
+"0x0 – 0x%llX" = "0x0 – 0x%llX";
+"Copy Encoded Value" = "复制编码值";
+"Open as Text" = "以文本打开";
+"Font Size" = "字体大小";

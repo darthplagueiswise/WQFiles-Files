@@ -1312,3 +1312,13 @@
 "Show at the Top" = "맨 위에 표시";
 "App containers" = "앱 컨테이너";
 "App extension containers" = "앱 확장 프로그램 컨테이너";
+
+"%@%@%@" = "%@%@%@";
+"Previous Page" = "Previous Page";
+"Next Page" = "Next Page";
+"No readable UTF-8 in this page" = "No readable UTF-8 in this page";
+"Empty file" = "Empty file";
+"0x0 – 0x%llX" = "0x0 – 0x%llX";
+"Copy Encoded Value" = "Copy Encoded Value";
+"Open as Text" = "Open as Text";
+"Font Size" = "Font Size";

@@ -13,6 +13,7 @@
 #import "WQSQLiteSave.h"
 #import "WQSQLiteSupport.h"
 #import "WQEditing.h"
+#import "WQPlistRows.h"
 #import "WQAccess.h"
 #import "WQSharing.h"
 #import "WQUI.h"
@@ -188,6 +189,56 @@ static NSString *wq_sqlite_rowid_alias(sqlite3 *db, NSString *table)
     return nil;
 }
 
+// Resolve indexes at submission, after pending row loads, so the selected
+// index still identifies the value on screen.
+static void wqs_find(UITableViewController *host, NSString *scope, NSString *previousQuery,
+                     void (^updateQuery)(NSString *), NSString *(^textAt)(NSIndexPath *))
+{
+    UIAlertController *alert = wq_alert_controller(@"Search", scope, UIAlertControllerStyleAlert);
+    [alert addTextFieldWithConfigurationHandler:^(UITextField *field) {
+        field.placeholder = WQLocalized(@"Search");
+        field.text = previousQuery;
+        field.autocorrectionType = UITextAutocorrectionTypeNo;
+        field.autocapitalizationType = UITextAutocapitalizationTypeNone;
+        field.spellCheckingType = UITextSpellCheckingTypeNo;
+        field.clearButtonMode = UITextFieldViewModeAlways;
+    }];
+    [alert addAction:wq_alert_action(@"Cancel", UIAlertActionStyleCancel, nil)];
+    __weak UIAlertController *weakAlert = alert;
+    [alert addAction:wq_alert_action(@"Find", UIAlertActionStyleDefault, ^(UIAlertAction *__unused action) {
+        NSString *query = weakAlert.textFields.firstObject.text ?: @"";
+        UITableView *table = host.tableView;
+        NSIndexPath *selected = [previousQuery isEqualToString:query] ? table.indexPathForSelectedRow : nil;
+        updateQuery(query);
+        [table reloadData];
+        if (!query.length) return;
+        NSIndexPath *first = nil;
+        for (NSInteger section = 0; section < table.numberOfSections; section++) {
+            NSInteger count = [table numberOfRowsInSection:section];
+            for (NSInteger row = 0; row < count; row++) {
+                NSIndexPath *path = [NSIndexPath indexPathForRow:row inSection:section];
+                NSString *text = textAt(path);
+                if (WQEditorMatchRange(text, query, NSMakeRange(0, text.length)).location == NSNotFound) continue;
+                if (!first) first = path;
+                if (!selected || [path compare:selected] == NSOrderedDescending) {
+                    [table selectRowAtIndexPath:path animated:YES scrollPosition:UITableViewScrollPositionMiddle];
+                    return;
+                }
+            }
+        }
+        if (first) [table selectRowAtIndexPath:first animated:YES scrollPosition:UITableViewScrollPositionMiddle];
+        else host.navigationItem.prompt = WQLocalized(@"Not found");
+    })];
+    host.navigationItem.prompt = nil;
+    [host presentViewController:alert animated:YES completion:nil];
+}
+
+static UIBarButtonItem *wqs_find_button(id target)
+{
+    return [[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemSearch
+        target:target action:@selector(findInTable)];
+}
+
 #pragma mark - Row detail
 
 // Text typed for a field, bound the way the field held its value before:
@@ -216,18 +267,20 @@ static BOOL wq_sqlite_bind_typed(sqlite3_stmt *stmt, int index, NSString *text, 
     return YES;
 }
 
-@interface WQSQLiteRowViewController : UITableViewController <WQUnsavedEditing>
+@interface WQSQLiteRowEdit : NSObject
 - (instancetype)initWithSnapshot:(WQSQLiteSnapshot *)snapshot table:(nullable NSString *)table rowidAlias:(nullable NSString *)alias
                            rowid:(long long)rowid columns:(NSArray<NSString *> *)columns values:(NSArray<NSString *> *)values
-                           types:(NSArray<NSNumber *> *)types title:(NSString *)title;
+                           types:(NSArray<NSNumber *> *)types host:(UIViewController *)host;
+- (void)editColumn:(NSUInteger)column;
+@property (nonatomic, copy, nullable) void (^busyChanged)(BOOL);
+@property (nonatomic, copy, nullable) void (^onChange)(NSNumber *oldRowid, NSNumber *newRowid, NSArray<NSString *> *values, NSArray<NSNumber *> *types);
 @end
 
-@implementation WQSQLiteRowViewController {
+@implementation WQSQLiteRowEdit {
     WQSQLiteSnapshot *_snapshot;
     NSString *_table, *_alias;
     long long _rowid;
-    BOOL _updating;
-    BOOL _fullLoaded;                 // the values are whole, not the list's previews
+    __weak UIViewController *_host;
     NSArray<NSString *> *_columns;
     NSArray<NSString *> *_values;
     NSArray<NSNumber *> *_types;
@@ -235,9 +288,9 @@ static BOOL wq_sqlite_bind_typed(sqlite3_stmt *stmt, int index, NSString *text, 
 
 - (instancetype)initWithSnapshot:(WQSQLiteSnapshot *)snapshot table:(NSString *)table rowidAlias:(NSString *)alias
                            rowid:(long long)rowid columns:(NSArray<NSString *> *)columns values:(NSArray<NSString *> *)values
-                           types:(NSArray<NSNumber *> *)types title:(NSString *)title
+                           types:(NSArray<NSNumber *> *)types host:(UIViewController *)host
 {
-    if ((self = [super initWithStyle:UITableViewStyleInsetGrouped])) {
+    if ((self = [super init])) {
         _snapshot = snapshot;
         _table = [table copy];
         _alias = [alias copy];
@@ -245,97 +298,53 @@ static BOOL wq_sqlite_bind_typed(sqlite3_stmt *stmt, int index, NSString *text, 
         _columns = [columns copy];
         _values = [values copy];
         _types = [types copy];
-        // A table row comes from the list as a preview (long values cut);
-        // it is read whole when the screen opens. Query results are whole.
-        _fullLoaded = !(table && alias);
-        self.title = title;
+        _host = host;
     }
     return self;
 }
 
-- (void)viewDidLoad
+- (void)editColumn:(NSUInteger)column
 {
-    [super viewDidLoad];
-    if (!_fullLoaded) [self loadFullRow];
-}
-
-- (void)loadFullRow
-{
+    if (column >= _columns.count) return;
     WQSQLiteSnapshot *snapshot = _snapshot;
+    NSUInteger generation = snapshot.generation;
     NSString *sql = [NSString stringWithFormat:@"SELECT * FROM %@ WHERE %@ = ?", wq_sqlite_quote_identifier(_table), _alias];
-    long long rowid = _rowid;
-    NSUInteger count = _columns.count;
-    __weak typeof(self) weakSelf = self;
+    if (self.busyChanged) self.busyChanged(YES);
     dispatch_async(snapshot.queue, ^{
-        NSMutableArray *values = nil, *types = nil;
         sqlite3_stmt *stmt = NULL;
+        NSString *value = nil;
+        int type = 0;
         if (sqlite3_prepare_v2(snapshot.db, sql.UTF8String, -1, &stmt, NULL) == SQLITE_OK) {
-            sqlite3_bind_int64(stmt, 1, rowid);
-            if (sqlite3_step(stmt) == SQLITE_ROW && (NSUInteger)sqlite3_column_count(stmt) == count) {
-                values = [NSMutableArray new];
-                types = [NSMutableArray new];
-                for (int i = 0; i < (int)count; i++) {
-                    int kind = 0;
-                    [values addObject:wq_sqlite_value(stmt, i, YES, &kind)];
-                    [types addObject:@(kind)];
-                }
-            }
+            sqlite3_bind_int64(stmt, 1, self->_rowid);
+            if (sqlite3_step(stmt) == SQLITE_ROW && (NSUInteger)sqlite3_column_count(stmt) == self->_columns.count)
+                value = wq_sqlite_value(stmt, (int)column, YES, &type);
         }
         sqlite3_finalize(stmt);
         dispatch_async(dispatch_get_main_queue(), ^{
-            typeof(self) strongSelf = weakSelf;
-            if (!strongSelf || !values) return;   // gone: the preview stays, and editing stays off
-            strongSelf->_values = values;
-            strongSelf->_types = types;
-            strongSelf->_fullLoaded = YES;
-            [strongSelf.tableView reloadData];
+            if (self.busyChanged) self.busyChanged(NO);
+            if (!self->_host.viewIfLoaded.window || snapshot.generation != generation || !snapshot.editing) return;
+            if (!value) { wq_alert(self->_host, @"Cannot change", @"The row is gone."); return; }
+            NSMutableArray *values = [self->_values mutableCopy];
+            NSMutableArray *types = [self->_types mutableCopy];
+            values[column] = value;
+            types[column] = @(type);
+            self->_values = values;
+            self->_types = types;
+            [self presentEditorForColumn:column];
         });
     });
 }
 
-- (BOOL)editable { return _snapshot.editing && _table && _alias && !_updating && _fullLoaded; }
-
-- (BOOL)wq_needsLeaveConfirmation { return NO; }
-- (void)confirmLeaveThen:(void (^)(void))proceed
+- (void)presentEditorForColumn:(NSUInteger)column
 {
-    if (_snapshot.owner) [_snapshot.owner confirmLeaveThen:proceed];
-    else proceed();
-}
-
-- (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView { return (NSInteger)_columns.count; }
-- (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section { return 1; }
-- (NSString *)tableView:(UITableView *)tableView titleForHeaderInSection:(NSInteger)section { return _columns[(NSUInteger)section]; }
-
-- (NSString *)tableView:(UITableView *)tableView titleForFooterInSection:(NSInteger)section
-{
-    return self.editable && section == (NSInteger)_columns.count - 1 ? WQLocalized(@"Tap a value to change it.") : nil;
-}
-
-- (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath
-{
-    UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"v"]
-        ?: [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:@"v"];
-    UIListContentConfiguration *c = cell.defaultContentConfiguration;
-    c.text = _values[(NSUInteger)indexPath.section];
-    c.textProperties.font = [UIFont monospacedSystemFontOfSize:14 weight:UIFontWeightRegular];
-    c.textProperties.numberOfLines = 0;
-    cell.contentConfiguration = c;
-    cell.selectionStyle = self.editable ? UITableViewCellSelectionStyleDefault : UITableViewCellSelectionStyleNone;
-    return cell;
-}
-
-- (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath
-{
-    [tableView deselectRowAtIndexPath:indexPath animated:YES];
-    if (!self.editable) return;
-    NSUInteger column = (NSUInteger)indexPath.section;
+    if (!_host || !_snapshot.editing || !_table || !_alias || column >= _types.count) return;
     int type = _types[column].intValue;
     if (type == SQLITE_BLOB) {
-        wq_alert(self, @"Can't edit here", @"Binary values can't be edited here. Use SQL with a hex literal, for example UPDATE t SET c = X'00ff' WHERE rowid = 1.");
+        wq_alert(_host, @"Can't edit here", @"Binary values can't be edited here. Use SQL with a hex literal, for example UPDATE t SET c = X'00ff' WHERE rowid = 1.");
         return;
     }
     if (type == WQSQLiteTextRaw) {
-        wq_alert(self, @"Can't edit here", @"This text has bytes that aren't plain UTF-8 (invalid or NUL bytes), so editing it here would change bytes you didn't touch. Use SQL with a hex literal, for example UPDATE t SET c = CAST(X'610062' AS TEXT) WHERE rowid = 1.");
+        wq_alert(_host, @"Can't edit here", @"This text has bytes that aren't plain UTF-8 (invalid or NUL bytes), so editing it here would change bytes you didn't touch. Use SQL with a hex literal, for example UPDATE t SET c = CAST(X'610062' AS TEXT) WHERE rowid = 1.");
         return;
     }
     NSString *name = _columns[column];
@@ -352,21 +361,22 @@ static BOOL wq_sqlite_bind_typed(sqlite3_stmt *stmt, int index, NSString *text, 
     [alert addAction:wq_alert_action(@"Set NULL", UIAlertActionStyleDestructive, ^(UIAlertAction *__unused a) {
         [self setColumn:column text:nil];
     })];
+    __weak UIAlertController *weakAlert = alert;
     [alert addAction:wq_alert_action(@"Save", UIAlertActionStyleDefault, ^(UIAlertAction *__unused a) {
-        NSString *typed = alert.textFields.firstObject.text ?: @"";
+        NSString *typed = weakAlert.textFields.firstObject.text ?: @"";
         // Unchanged text writes nothing: a NULL stays NULL instead of
         // becoming '', and a number keeps its exact value (review DR-29).
         if ([typed isEqualToString:current]) return;
         [self setColumn:column text:typed];
     })];
     alert.preferredAction = alert.actions.lastObject;
-    [self presentViewController:alert animated:YES completion:nil];
+    [_host presentViewController:alert animated:YES completion:nil];
 }
 
 // Writes one field of this row in the copy, then reads the row back.
 - (void)setColumn:(NSUInteger)column text:(nullable NSString *)text
 {
-    _updating = YES;
+    if (self.busyChanged) self.busyChanged(YES);
     WQSQLiteSnapshot *snapshot = _snapshot;
     NSString *table = wq_sqlite_quote_identifier(_table), *alias = _alias;
     NSString *name = _columns[column];
@@ -406,7 +416,7 @@ static BOOL wq_sqlite_bind_typed(sqlite3_stmt *stmt, int index, NSString *text, 
                     types = [NSMutableArray new];
                     for (int i = 0; i < (int)count; i++) {
                         int kind = 0;
-                        [values addObject:wq_sqlite_value(stmt, i, YES, &kind)];
+                        [values addObject:wq_sqlite_value(stmt, i, NO, &kind)];
                         [types addObject:@(kind)];
                     }
                 }
@@ -414,35 +424,14 @@ static BOOL wq_sqlite_bind_typed(sqlite3_stmt *stmt, int index, NSString *text, 
             sqlite3_finalize(stmt);
         }
         dispatch_async(dispatch_get_main_queue(), ^{
-            self->_updating = NO;
-            if (error) { wq_alert(self, @"Cannot change", error); return; }
-            self->_rowid = updatedRowid;
-            [snapshot changed];
-            if (values) {
-                self->_values = values;
-                self->_types = types;
-            } else {
-                // The list re-reads itself (the generation changed); this
-                // screen would show the old values, so stop offering edits.
-                self->_table = nil;
-                wq_alert(self, @"Done", @"The value was changed in the copy, but the row could not be read again. Go back to see the current rows.");
+            if (!error) {
+                [snapshot changed];
+                if (self.onChange) self.onChange(@(rowid), @(updatedRowid), values, types);
             }
-            [self.tableView reloadData];
+            if (self.busyChanged) self.busyChanged(NO);
+            if (error && self->_host) wq_alert(self->_host, @"Cannot change", error);
         });
     });
-}
-
-- (UIContextMenuConfiguration *)tableView:(UITableView *)tableView
-    contextMenuConfigurationForRowAtIndexPath:(NSIndexPath *)indexPath point:(CGPoint)point
-{
-    NSString *value = _values[(NSUInteger)indexPath.section];
-    return [UIContextMenuConfiguration configurationWithIdentifier:nil previewProvider:nil
-        actionProvider:^UIMenu *(NSArray<UIMenuElement *> *__unused suggested) {
-        return [UIMenu menuWithChildren:@[[UIAction actionWithTitle:WQLocalizedNullable(@"Copy") image:[UIImage systemImageNamed:@"doc.on.doc"]
-                                                          identifier:nil handler:^(UIAction *__unused a) {
-            UIPasteboard.generalPasteboard.string = value;
-        }]]];
-    }];
 }
 
 @end
@@ -454,6 +443,17 @@ static BOOL wq_sqlite_bind_typed(sqlite3_stmt *stmt, int index, NSString *text, 
                      exportName:(nullable NSString *)exportName limit:(NSUInteger)limit;
 // The rows of one table: loaded with their rowid so they can be edited.
 - (instancetype)initWithSnapshot:(WQSQLiteSnapshot *)snapshot table:(NSString *)table;
+@property (nonatomic, weak) UITableViewController *inlineHost;
+@property (nonatomic, copy) void (^onRowsChanged)(void);
+@property (nonatomic, readonly) BOOL mutating;
+- (NSUInteger)visibleRowCount;
+- (NSString *)searchTextAtRow:(NSUInteger)index;
+- (UITableViewCell *)inlineCellInTable:(UITableView *)tableView row:(NSUInteger)index query:(NSString *)query;
+- (void)displayInlineRow:(NSUInteger)index;
+- (void)editInlineRow:(NSUInteger)index;
+- (UIContextMenuConfiguration *)contextMenuForInlineRow:(NSUInteger)index;
+- (UISwipeActionsConfiguration *)swipeForInlineRow:(NSUInteger)index;
+- (void)exportCSV:(nullable UIBarButtonItem *)sender;
 @end
 
 @implementation WQSQLiteRowsViewController {
@@ -467,16 +467,17 @@ static BOOL wq_sqlite_bind_typed(sqlite3_stmt *stmt, int index, NSString *text, 
     NSMutableArray<NSNumber *> *_rowids;
     NSString *_table, *_alias;       // _alias: how this table's rowid is reached, if it has one
     BOOL _aliasResolved;
-    BOOL _deletesAreLocal;          // no triggers or foreign keys: deleting affects only its own row
+    BOOL _rowWritesAreLocal;          // no triggers or foreign keys: a write changes only its own row
     NSUInteger _generation;
     NSUInteger _loadEpoch;            // bumps when the shown rows are thrown away
-    BOOL _loading, _done, _budgetReached;
+    BOOL _loading, _done, _mutating, _budgetReached;
     NSUInteger _resultCost;
-    NSUInteger _restoreRows;          // after a reload: read this many rows again, then
-    CGPoint _restoreOffset;           // scroll back to where the list was
+    NSUInteger _restoreRows;
+    CGPoint _restoreOffset;
     NSString *_error;
     NSMutableArray<NSString *> *_exportDirs;
     BOOL _exporting;
+    NSString *_findQuery;
 }
 
 - (void)dealloc
@@ -502,17 +503,28 @@ static BOOL wq_sqlite_bind_typed(sqlite3_stmt *stmt, int index, NSString *text, 
 - (void)viewWillAppear:(BOOL)animated
 {
     [super viewWillAppear:animated];
+    [self refreshIfChanged];
+}
+
+- (BOOL)mutating { return _mutating; }
+
+- (void)rowsChanged
+{
+    if (self.onRowsChanged) self.onRowsChanged();
+    else [self.tableView reloadData];
+}
+
+- (void)refreshIfChanged
+{
     // Changed through SQL (or another screen) since these rows were read.
-    if (_generation != _snapshot.generation && (_rows.count || _done)) [self reloadAllRows];
+    if (_generation != _snapshot.generation) [self reloadAllRows];
 }
 
 - (void)reloadAllRows
 {
-    // Back from editing row 500: read as many rows as were shown and keep the
-    // place, instead of starting again at the top.
     if (!_restoreRows) {
         _restoreRows = _rows.count;
-        _restoreOffset = self.tableView.contentOffset;
+        _restoreOffset = (self.inlineHost ?: self).tableView.contentOffset;
     }
     _generation = _snapshot.generation;
     _loadEpoch++;
@@ -520,12 +532,17 @@ static BOOL wq_sqlite_bind_typed(sqlite3_stmt *stmt, int index, NSString *text, 
     [_types removeAllObjects];
     [_rowids removeAllObjects];
     _done = NO;
-    _resultCost = 0;
     _budgetReached = NO;
+    _resultCost = 0;
     _error = nil;
     _columns = nil;
-    [self.tableView reloadData];
-    [self loadMore];
+    __weak typeof(self) weak = self;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        WQSQLiteRowsViewController *owner = weak;
+        if (!owner) return;
+        if (owner->_restoreRows) [owner loadMore];
+        else [owner rowsChanged];
+    });
 }
 
 - (instancetype)initWithSnapshot:(WQSQLiteSnapshot *)snapshot sql:(NSString *)sql title:(NSString *)title
@@ -552,17 +569,28 @@ static BOOL wq_sqlite_bind_typed(sqlite3_stmt *stmt, int index, NSString *text, 
         self.navigationItem.rightBarButtonItem = [[UIBarButtonItem alloc] initWithTitle:WQLocalizedNullable(@"CSV") style:UIBarButtonItemStylePlain
                                                                                  target:self action:@selector(exportCSV:)];
     }
+    NSArray *items = self.navigationItem.rightBarButtonItems ?: @[];
+    __weak typeof(self) weak = self;
+    UIBarButtonItem *more = [[UIBarButtonItem alloc] initWithImage:[UIImage systemImageNamed:@"ellipsis.circle"]
+        menu:[UIMenu menuWithChildren:@[WQEditorFontMenu(^{ [weak.tableView reloadData]; })]]];
+    self.navigationItem.rightBarButtonItems = [items arrayByAddingObjectsFromArray:@[wqs_find_button(self), more]];
     [self loadMore];
+}
+
+- (void)findInTable
+{
+    wqs_find(self, @"Loaded rows", _findQuery, ^(NSString *query) { self->_findQuery = query; }, ^NSString *(NSIndexPath *path) {
+        return [self searchTextAtRow:(NSUInteger)path.row];
+    });
 }
 
 - (void)loadMore
 {
-    if (_loading || _done) return;
+    if (_loading || _done || _mutating) return;
     _loading = YES;
     NSUInteger offset = _rows.count;
     NSUInteger previousCost = _resultCost;
-    NSUInteger page = _limit ? _limit
-        : _restoreRows > offset ? MIN(MAX(_restoreRows - offset, kWQSQLitePage), (NSUInteger)2000) : kWQSQLitePage;
+    NSUInteger page = _limit ? _limit : kWQSQLitePage;
     WQSQLiteSnapshot *snapshot = _snapshot;
     NSString *table = _table, *knownAlias = _alias;
     BOOL aliasResolved = _aliasResolved;
@@ -590,8 +618,6 @@ static BOOL wq_sqlite_bind_typed(sqlite3_stmt *stmt, int index, NSString *text, 
         // tables page with LIMIT/OFFSET; a query (which may be a PRAGMA or
         // EXPLAIN, and can't be wrapped) runs as typed and stops after
         // `limit` rows.
-        NSUInteger resultCost = previousCost;
-        BOOL budgetReached = NO;
         NSString *after = offset && lastRowid ? [NSString stringWithFormat:@" WHERE %@ > %lld", alias, lastRowid.longLongValue] : @"";
         NSString *sql = limit ? baseSQL
             : alias && (!offset || lastRowid)
@@ -604,6 +630,8 @@ static BOOL wq_sqlite_bind_typed(sqlite3_stmt *stmt, int index, NSString *text, 
         NSMutableArray *columns = [NSMutableArray new];
         NSMutableArray *rows = [NSMutableArray new], *types = [NSMutableArray new], *rowids = [NSMutableArray new];
         NSString *error = nil;
+        NSUInteger resultCost = previousCost;
+        BOOL budgetReached = NO;
         sqlite3_stmt *stmt = NULL;
         if (sqlite3_prepare_v2(snapshot.db, sql.UTF8String, -1, &stmt, NULL) != SQLITE_OK) {
             error = WQSQLiteString(sqlite3_errmsg(snapshot.db));
@@ -648,13 +676,22 @@ static BOOL wq_sqlite_bind_typed(sqlite3_stmt *stmt, int index, NSString *text, 
         dispatch_async(dispatch_get_main_queue(), ^{
             self->_loading = NO;
             if (epoch != self->_loadEpoch || generation != self->_generation || snapshot != self->_snapshot) {
-                [self loadMore];
+                if (!self->_mutating) {
+                    if (self->_restoreRows) [self loadMore];
+                    else [self rowsChanged];
+                }
                 return;
             }
-            if (!self->_aliasResolved) self->_deletesAreLocal = local;
+            if (!self->_aliasResolved) self->_rowWritesAreLocal = local;
             self->_alias = alias;
             self->_aliasResolved = YES;
-            if (error) { self->_error = error; self->_done = YES; self->_restoreRows = 0; [self.tableView reloadData]; return; }
+            if (error) {
+                self->_error = error;
+                self->_done = YES;
+                self->_restoreRows = 0;
+                [self rowsChanged];
+                return;
+            }
             self->_resultCost = resultCost;
             self->_budgetReached = budgetReached;
             if (!self->_columns) self->_columns = columns;
@@ -662,87 +699,159 @@ static BOOL wq_sqlite_bind_typed(sqlite3_stmt *stmt, int index, NSString *text, 
             [self->_types addObjectsFromArray:types];
             [self->_rowids addObjectsFromArray:rowids];
             if (rows.count < page || self->_limit) self->_done = YES;
-            [self.tableView reloadData];
+            if (self->_restoreRows && self->_rows.count < self->_restoreRows && !self->_done) {
+                [self loadMore];
+                return;
+            }
+            [self rowsChanged];
             if (self->_restoreRows) {
-                if (self->_rows.count < self->_restoreRows && !self->_done) { [self loadMore]; return; }
                 self->_restoreRows = 0;
-                UITableView *tv = self.tableView;
-                [tv layoutIfNeeded];
-                CGFloat top = -tv.adjustedContentInset.top;
-                CGFloat bottom = MAX(top, tv.contentSize.height + tv.adjustedContentInset.bottom - tv.bounds.size.height);
-                tv.contentOffset = CGPointMake(self->_restoreOffset.x, MIN(MAX(self->_restoreOffset.y, top), bottom));
+                UITableView *tableView = (self.inlineHost ?: self).tableView;
+                [tableView layoutIfNeeded];
+                CGFloat top = -tableView.adjustedContentInset.top;
+                CGFloat bottom = MAX(top, tableView.contentSize.height + tableView.adjustedContentInset.bottom - tableView.bounds.size.height);
+                tableView.contentOffset = CGPointMake(self->_restoreOffset.x, MIN(MAX(self->_restoreOffset.y, top), bottom));
             }
         });
     });
 }
 
+- (NSUInteger)visibleRowCount
+{
+    return _error || !_rows.count ? 1 : _rows.count * (_columns.count + 1);
+}
+
+- (NSString *)searchTextAtRow:(NSUInteger)index
+{
+    if (!_columns || !_rows.count || index >= self.visibleRowCount) return nil;
+    NSUInteger width = _columns.count + 1, col = index % width;
+    if (!col) return WQLocalizedFormat(@"Row %ld", (long)(index / width + 1));
+    return [NSString stringWithFormat:@"%@ %@", _columns[col - 1], _rows[index / width][col - 1]];
+}
+
+- (UITableViewCell *)inlineCellInTable:(UITableView *)tableView row:(NSUInteger)index query:(NSString *)query
+{
+    UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"sqlite-value"]
+        ?: [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:@"sqlite-value"];
+    cell.selectionStyle = UITableViewCellSelectionStyleNone;
+    WQPlistRowIndent(cell, 0);
+    if (_error || !_rows.count) {
+        NSString *message = _budgetReached ? WQLocalized(@"Value too large") : WQLocalized(_done ? @"No rows" : @"Loading…");
+        UIListContentConfiguration *content = WQPlistRowContent(_error ?: message, nil, NO, nil);
+        content.textProperties.color = _error ? UIColor.systemRedColor : UIColor.secondaryLabelColor;
+        cell.contentConfiguration = content;
+        return cell;
+    }
+    NSUInteger width = _columns.count + 1, row = index / width, column = index % width;
+    NSString *name = column ? _columns[column - 1] : WQLocalizedFormat(@"Row %ld", (long)row + 1);
+    NSString *value = column ? WQEditorValuePreview(_rows[row][column - 1], query) : nil;
+    WQPlistRowIndent(cell, column ? 2 : 1);
+    cell.contentConfiguration = WQPlistRowContent(name, value, !column, query);
+    if (column && _snapshot.editing && _alias && row < _rowids.count)
+        cell.selectionStyle = UITableViewCellSelectionStyleDefault;
+    return cell;
+}
+
+- (void)displayInlineRow:(NSUInteger)index
+{
+    [self refreshIfChanged];
+    if (!_rows.count || index / (_columns.count + 1) + 8 >= _rows.count) [self loadMore];
+}
+
+- (void)editInlineRow:(NSUInteger)index
+{
+    NSUInteger width = _columns.count + 1, row = index / width, column = index % width;
+    if (_mutating || _error || !column || !_snapshot.editing || !_alias ||
+        row >= _rowids.count || _generation != _snapshot.generation) return;
+    UITableViewController *host = self.inlineHost ?: self;
+    WQSQLiteRowEdit *editor = [[WQSQLiteRowEdit alloc]
+        initWithSnapshot:_snapshot table:_table rowidAlias:_alias rowid:_rowids[row].longLongValue
+        columns:_columns values:_rows[row] types:_types[row] host:host];
+    __weak typeof(self) weak = self;
+    editor.busyChanged = ^(BOOL busy) {
+        WQSQLiteRowsViewController *owner = weak;
+        if (!owner) return;
+        owner->_mutating = busy;
+        if (busy) {
+            // A page already queued belongs to the old row ordering.
+            owner->_loadEpoch++;
+        }
+        [owner rowsChanged];
+    };
+    editor.onChange = ^(NSNumber *oldRowid, NSNumber *newRowid, NSArray<NSString *> *values, NSArray<NSNumber *> *types) {
+        WQSQLiteRowsViewController *owner = weak;
+        if (!owner) return;
+        NSUInteger at = [owner->_rowids indexOfObject:oldRowid];
+        if (!owner->_rowWritesAreLocal || !values || ![oldRowid isEqualToNumber:newRowid] || at == NSNotFound) {
+            [owner refreshIfChanged];
+            return;
+        }
+        owner->_rows[at] = values;
+        owner->_types[at] = types;
+        owner->_generation = owner->_snapshot.generation;
+        [owner rowsChanged];
+    };
+    [editor editColumn:column - 1];
+}
+
+- (UIContextMenuConfiguration *)contextMenuForInlineRow:(NSUInteger)index
+{
+    NSUInteger width = _columns.count + 1, row = index / width, column = index % width;
+    if (_error || !column || row >= _rows.count) return nil;
+    NSString *text = _rows[row][column - 1];
+    return [UIContextMenuConfiguration configurationWithIdentifier:nil previewProvider:nil
+        actionProvider:^UIMenu *(NSArray<UIMenuElement *> *__unused suggested) {
+            UIAction *copy = [UIAction actionWithTitle:WQLocalized(@"Copy") image:[UIImage systemImageNamed:@"doc.on.doc"]
+                identifier:nil handler:^(UIAction *__unused action) { UIPasteboard.generalPasteboard.string = text; }];
+            return [UIMenu menuWithChildren:@[copy]];
+        }];
+}
+
 - (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section
 {
-    return (_error || (!_rows.count && _done)) ? 1 : (NSInteger)_rows.count;
+    return (NSInteger)self.visibleRowCount;
 }
 
 - (NSString *)tableView:(UITableView *)tableView titleForHeaderInSection:(NSInteger)section
 {
     if (_error || !_columns) return nil;
     NSString *more = _done ? @"" : @"+";
-    if (_budgetReached || (_limit && _rows.count >= _limit)) more = WQLocalizedFormat(@" (first %lu)", (unsigned long)_rows.count);
+    if (_limit && _rows.count >= _limit) more = WQLocalizedFormat(@" (first %lu)", (unsigned long)_limit);
     return WQLocalizedFormat(@"%lu%@ rows · %lu columns", (unsigned long)_rows.count, more, (unsigned long)_columns.count);
 }
 
 - (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath
 {
-    UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"row"]
-        ?: [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:@"row"];
-    UIListContentConfiguration *c = cell.defaultContentConfiguration;
-    if (_error || !_rows.count) {
-        c.text = _error ?: (_budgetReached ? WQLocalized(@"Value too large") : WQLocalized(@"No rows"));
-        c.textProperties.color = _error ? UIColor.systemRedColor : UIColor.secondaryLabelColor;
-        c.textProperties.numberOfLines = 0;
-        cell.contentConfiguration = c;
-        cell.accessoryType = UITableViewCellAccessoryNone;
-        return cell;
-    }
-    NSArray<NSString *> *values = _rows[(NSUInteger)indexPath.row];
-    NSMutableArray *parts = [NSMutableArray new];
-    for (NSUInteger i = 0; i < values.count && i < _columns.count; i++) {
-        NSString *v = values[i];
-        if (v.length > 80) v = [[v substringToIndex:80] stringByAppendingString:@"…"];
-        [parts addObject:[NSString stringWithFormat:@"%@: %@", _columns[i], v]];
-    }
-    c.text = parts.firstObject;
-    c.secondaryText = parts.count > 1 ? [[parts subarrayWithRange:NSMakeRange(1, parts.count - 1)] componentsJoinedByString:@" · "] : nil;
-    c.textProperties.font = [UIFont monospacedSystemFontOfSize:14 weight:UIFontWeightRegular];
-    c.secondaryTextProperties.numberOfLines = 2;
-    c.secondaryTextProperties.color = UIColor.secondaryLabelColor;
-    cell.contentConfiguration = c;
-    cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
-    if ((NSUInteger)indexPath.row + 20 >= _rows.count) [self loadMore];
-    return cell;
+    return [self inlineCellInTable:tableView row:(NSUInteger)indexPath.row query:_findQuery];
+}
+
+- (void)tableView:(UITableView *)tableView willDisplayCell:(UITableViewCell *)cell forRowAtIndexPath:(NSIndexPath *)indexPath
+{
+    [self displayInlineRow:(NSUInteger)indexPath.row];
 }
 
 - (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath
 {
     [tableView deselectRowAtIndexPath:indexPath animated:YES];
-    if (_error || (NSUInteger)indexPath.row >= _rows.count) return;
-    NSUInteger row = (NSUInteger)indexPath.row;
-    BOOL hasRowid = row < _rowids.count;
-    WQSQLiteRowViewController *detail = [[WQSQLiteRowViewController alloc]
-        initWithSnapshot:_snapshot table:hasRowid ? _table : nil rowidAlias:hasRowid ? _alias : nil
-                   rowid:hasRowid ? _rowids[row].longLongValue : 0 columns:_columns values:_rows[row]
-                   types:row < _types.count ? _types[row] : @[]
-                   title:WQLocalizedFormat(@"Row %ld", (long)indexPath.row + 1)];
-    // UPDATE can remove another row through ON CONFLICT REPLACE. The
-    // snapshot generation refreshes this list on return from the editor.
-    [self.navigationController pushViewController:detail animated:YES];
+    [self editInlineRow:(NSUInteger)indexPath.row];
 }
 
-- (UISwipeActionsConfiguration *)tableView:(UITableView *)tableView trailingSwipeActionsConfigurationForRowAtIndexPath:(NSIndexPath *)indexPath
+- (UIContextMenuConfiguration *)tableView:(UITableView *)tableView
+    contextMenuConfigurationForRowsAtIndexPaths:(NSArray<NSIndexPath *> *)paths point:(CGPoint)point
 {
-    NSUInteger row = (NSUInteger)indexPath.row;
-    if (!_snapshot.editing || !_alias || _error || row >= _rowids.count || !wq_deleting_allowed()) return nil;
+    return paths.count == 1 ? [self contextMenuForInlineRow:(NSUInteger)paths.firstObject.row] : nil;
+}
+
+- (UISwipeActionsConfiguration *)swipeForInlineRow:(NSUInteger)index
+{
+    NSUInteger width = _columns.count + 1, row = index / width;
+    if (index % width || _mutating || !_snapshot.editing || !_alias || _error ||
+        row >= _rowids.count || !wq_deleting_allowed()) return nil;
+    NSNumber *rowid = _rowids[row];
     UIContextualAction *del = [UIContextualAction contextualActionWithStyle:UIContextualActionStyleDestructive
         title:WQLocalizedNullable(@"Delete") handler:^(UIContextualAction *__unused a, UIView *__unused v, void (^done)(BOOL)) {
-        [self deleteRowWithRowid:self->_rowids[row] done:done];
+        if (self->_mutating || self->_generation != self->_snapshot.generation) { done(NO); return; }
+        [self deleteRowWithRowid:rowid done:done];
     }];
     UISwipeActionsConfiguration *config = [UISwipeActionsConfiguration configurationWithActions:@[del]];
     config.performsFirstActionWithFullSwipe = NO;
@@ -751,6 +860,9 @@ static BOOL wq_sqlite_bind_typed(sqlite3_stmt *stmt, int index, NSString *text, 
 
 - (void)deleteRowWithRowid:(NSNumber *)rowid done:(void (^)(BOOL))done
 {
+    _mutating = YES;
+    _loadEpoch++;
+    [self rowsChanged];
     WQSQLiteSnapshot *snapshot = _snapshot;
     NSString *sql = [NSString stringWithFormat:@"DELETE FROM %@ WHERE %@ = ?", wq_sqlite_quote_identifier(_table), _alias];
     dispatch_async(snapshot.queue, ^{
@@ -763,9 +875,10 @@ static BOOL wq_sqlite_bind_typed(sqlite3_stmt *stmt, int index, NSString *text, 
         }
         sqlite3_finalize(stmt);
         dispatch_async(dispatch_get_main_queue(), ^{
-            if (error) { done(NO); wq_alert(self, @"Cannot delete", error); return; }
+            self->_mutating = NO;
+            if (error) { done(NO); [self rowsChanged]; wq_alert(self.inlineHost ?: self, @"Cannot delete", error); return; }
             [snapshot changed];
-            if (!self->_deletesAreLocal) { done(YES); [self reloadAllRows]; return; }
+            if (!self->_rowWritesAreLocal) { done(YES); [self reloadAllRows]; return; }
             self->_generation = snapshot.generation;
             NSUInteger at = [self->_rowids indexOfObject:rowid];
             if (at != NSNotFound) {
@@ -774,7 +887,7 @@ static BOOL wq_sqlite_bind_typed(sqlite3_stmt *stmt, int index, NSString *text, 
                 if (at < self->_types.count) [self->_types removeObjectAtIndex:at];
             }
             done(YES);
-            [self.tableView reloadData];
+            [self rowsChanged];
         });
     });
 }
@@ -789,7 +902,7 @@ static BOOL wq_sqlite_bind_typed(sqlite3_stmt *stmt, int index, NSString *text, 
     NSString *dir = [[NSTemporaryDirectory() stringByAppendingPathComponent:@"wq-sqlite-export"]
                      stringByAppendingPathComponent:NSUUID.UUID.UUIDString];
     if (![NSFileManager.defaultManager createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil]) {
-        wq_alert(self, @"Cannot export", WQLocalized(@"cannot create the CSV file"));
+        wq_alert(self.inlineHost ?: self, @"Cannot export", WQLocalized(@"cannot create the CSV file"));
         return;
     }
     if (!_exportDirs) _exportDirs = [NSMutableArray new];
@@ -808,8 +921,8 @@ static BOOL wq_sqlite_bind_typed(sqlite3_stmt *stmt, int index, NSString *text, 
             if (!strongSelf) return;
             strongSelf->_exporting = NO;
             sender.enabled = YES;
-            if (!ok) { wq_alert(strongSelf, @"Cannot export", error ?: @"?"); return; }
-            wq_share(strongSelf, out, nil);
+            if (!ok) { wq_alert(strongSelf.inlineHost ?: strongSelf, @"Cannot export", error ?: @"?"); return; }
+            wq_share(strongSelf.inlineHost ?: strongSelf, out, nil);
         });
     });
 }
@@ -859,9 +972,21 @@ static BOOL wq_sqlite_bind_typed(sqlite3_stmt *stmt, int index, NSString *text, 
         [_textView.leadingAnchor constraintEqualToAnchor:g.leadingAnchor constant:8],
         [_textView.trailingAnchor constraintEqualToAnchor:g.trailingAnchor constant:-8],
     ]];
-    self.navigationItem.rightBarButtonItem = [[UIBarButtonItem alloc] initWithTitle:WQLocalizedNullable(@"Run") style:wq_primary_button_style()
-                                                                             target:self action:@selector(run)];
+    UIBarButtonItem *run = [[UIBarButtonItem alloc] initWithTitle:WQLocalizedNullable(@"Run")
+        style:wq_primary_button_style() target:self action:@selector(run)];
+    self.navigationItem.rightBarButtonItems = @[run];
+    if (@available(iOS 16.0, *)) {
+        _textView.findInteractionEnabled = YES;
+        UIBarButtonItem *find = [[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemSearch
+            target:self action:@selector(findSQL)];
+        self.navigationItem.rightBarButtonItems = @[run, find];
+    }
     [_textView becomeFirstResponder];
+}
+
+- (void)findSQL
+{
+    if (@available(iOS 16.0, *)) [_textView.findInteraction presentFindNavigatorShowingReplace:NO];
 }
 
 - (BOOL)wq_needsLeaveConfirmation { return _running; }
@@ -1000,9 +1125,11 @@ static int wq_sqlite_edit_authorizer(void *__unused context, int action, const c
 @end
 
 @implementation WQSQLiteViewController {
+    NSString *_findQuery;
     NSString *_path;
     BOOL _readOnly;
     WQSQLiteSnapshot *_snapshot;
+    NSArray<WQSQLiteRowsViewController *> *_tableRows;
     NSArray<NSDictionary *> *_tables;   // name, type
     NSMutableDictionary<NSString *, NSNumber *> *_counts;
     NSString *_error;
@@ -1053,6 +1180,7 @@ static int wq_sqlite_edit_authorizer(void *__unused context, int action, const c
     _loading = YES;
     _snapshot = nil;
     _tables = nil;
+    _tableRows = nil;
     _error = nil;
     [_counts removeAllObjects];
     [self.tableView reloadData];
@@ -1091,6 +1219,30 @@ static int wq_sqlite_edit_authorizer(void *__unused context, int action, const c
             if (snapshot != self->_snapshot) return;
             self->_loading = NO;
             self->_tables = tables;
+            NSMutableArray *tableRows = [NSMutableArray arrayWithCapacity:tables.count];
+            __weak typeof(self) weak = self;
+            for (NSDictionary *table in tables) {
+                NSString *name = table[@"name"];
+                WQSQLiteRowsViewController *rows = [table[@"type"] isEqual:@"table"] ?
+                    [[WQSQLiteRowsViewController alloc] initWithSnapshot:snapshot table:name] :
+                    [[WQSQLiteRowsViewController alloc] initWithSnapshot:snapshot
+                        sql:[@"SELECT * FROM " stringByAppendingString:wq_sqlite_quote_identifier(name)]
+                        title:name exportName:name limit:0];
+                rows.inlineHost = self;
+                rows.onRowsChanged = ^{
+                    WQSQLiteViewController *owner = weak;
+                    if (!owner || owner->_snapshot != snapshot) return;
+                    if (owner->_shownGeneration != snapshot.generation) {
+                        owner->_shownGeneration = snapshot.generation;
+                        [owner->_counts removeAllObjects];
+                        [owner countRows];
+                    }
+                    [owner updateButtons];
+                    [owner.tableView reloadData];
+                };
+                [tableRows addObject:rows];
+            }
+            self->_tableRows = tableRows;
             [self->_counts removeAllObjects];
             [self.tableView reloadData];
             [self updateButtons];
@@ -1099,17 +1251,24 @@ static int wq_sqlite_edit_authorizer(void *__unused context, int action, const c
     });
 }
 
+- (BOOL)mutatingRows
+{
+    for (WQSQLiteRowsViewController *rows in _tableRows)
+        if (rows.mutating) return YES;
+    return NO;
+}
+
 // Edit (when the database may be changed), or Save while editing; SQL.
 - (void)updateButtons
 {
     UIBarButtonItem *sql = [[UIBarButtonItem alloc] initWithTitle:WQLocalizedNullable(@"SQL") style:UIBarButtonItemStylePlain
                                                            target:self action:@selector(openQuery)];
-    sql.enabled = _snapshot != nil && !_saving;
+    sql.enabled = _snapshot != nil && !_saving && !self.mutatingRows;
     NSMutableArray *items = [NSMutableArray new];
     if (_snapshot.editing) {
         UIBarButtonItem *save = [[UIBarButtonItem alloc] initWithTitle:WQLocalizedNullable(@"Save") style:wq_primary_button_style()
                                                                 target:self action:@selector(confirmSave)];
-        save.enabled = _snapshot.dirty && !_saving;
+        save.enabled = _snapshot.dirty && !_saving && !self.mutatingRows;
         [items addObject:save];
     } else if (!_readOnly) {
         UIBarButtonItem *edit = [[UIBarButtonItem alloc] initWithTitle:WQLocalizedNullable(@"Edit") style:UIBarButtonItemStylePlain
@@ -1118,7 +1277,21 @@ static int wq_sqlite_edit_authorizer(void *__unused context, int action, const c
         [items addObject:edit];
     }
     [items addObject:sql];
+    [items addObject:wqs_find_button(self)];
+    __weak typeof(self) weak = self;
+    [items addObject:[[UIBarButtonItem alloc] initWithImage:[UIImage systemImageNamed:@"ellipsis.circle"]
+        menu:[UIMenu menuWithChildren:@[WQEditorFontMenu(^{ [weak.tableView reloadData]; })]]]];
     self.navigationItem.rightBarButtonItems = items;
+}
+
+- (void)findInTable
+{
+    wqs_find(self, @"Tables and views", _findQuery, ^(NSString *query) { self->_findQuery = query; }, ^NSString *(NSIndexPath *path) {
+        NSUInteger section = (NSUInteger)path.section;
+        if (section >= self->_tableRows.count) return nil;
+        if (path.row == 0) return self->_tables[section][@"name"];
+        return [self->_tableRows[section] searchTextAtRow:(NSUInteger)path.row - 1];
+    });
 }
 
 - (void)startEditing
@@ -1156,7 +1329,7 @@ static int wq_sqlite_edit_authorizer(void *__unused context, int action, const c
 
 - (void)confirmSaveThen:(nullable void (^)(void))after
 {
-    if (!_snapshot.dirty || _saving) return;
+    if (!_snapshot.dirty || _saving || self.mutatingRows) return;
     UIAlertController *alert = wq_alert_controller(@"Save to the app?",
         @"Force-quit the app first (swipe it away in the app switcher): saving while it runs can corrupt its data. The previous database is kept in Backups.",
         UIAlertControllerStyleAlert);
@@ -1170,7 +1343,7 @@ static int wq_sqlite_edit_authorizer(void *__unused context, int action, const c
     WQSQLiteSnapshot *snapshot = _snapshot;
     NSDictionary *state = snapshot.sourceState;
     NSString *path = _path;
-    if (!snapshot || !state) return;
+    if (!snapshot || !state || self.mutatingRows) return;
     _saving = YES;
     [self updateButtons];
     dispatch_async(snapshot.queue, ^{
@@ -1191,11 +1364,11 @@ static int wq_sqlite_edit_authorizer(void *__unused context, int action, const c
     });
 }
 
-- (BOOL)wq_needsLeaveConfirmation { return _snapshot.dirty || _saving; }
+- (BOOL)wq_needsLeaveConfirmation { return _snapshot.dirty || _saving || self.mutatingRows; }
 
 - (void)confirmLeaveThen:(void (^)(void))proceed
 {
-    if (_saving) return;
+    if (_saving || self.mutatingRows) return;
     if (!_snapshot.dirty) { proceed(); return; }
     UIAlertController *alert = wq_alert_controller(@"Unsaved changes",
         @"The changes to this database have not been saved to the app.", UIAlertControllerStyleAlert);
@@ -1249,23 +1422,24 @@ static int wq_sqlite_edit_authorizer(void *__unused context, int action, const c
 
 - (void)openQuery
 {
-    if (!_snapshot) return;
+    if (!_snapshot || _saving || self.mutatingRows) return;
     [self.navigationController pushViewController:[[WQSQLiteQueryViewController alloc] initWithSnapshot:_snapshot] animated:YES];
+}
+
+- (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView
+{
+    return (!_loading && !_error && _tables.count) ? (NSInteger)_tables.count : 1;
 }
 
 - (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section
 {
-    return (_loading || _error || !_tables.count) ? 1 : (NSInteger)_tables.count;
-}
-
-- (NSString *)tableView:(UITableView *)tableView titleForHeaderInSection:(NSInteger)section
-{
-    return _tables.count ? WQLocalized(@"Tables and views") : nil;
+    if (_loading || _error || !_tables.count) return 1;
+    return (NSInteger)_tableRows[(NSUInteger)section].visibleRowCount + 1;
 }
 
 - (NSString *)tableView:(UITableView *)tableView titleForFooterInSection:(NSInteger)section
 {
-    if (!_snapshot) return nil;
+    if (!_snapshot || section != [self numberOfSectionsInTableView:tableView] - 1) return nil;
     if (_snapshot.editing)
         return WQLocalized(@"Editing WQ Files' copy: tap a value in a row to change it, swipe a row to delete it, or use SQL. Save writes the copy to the app; force-quit the app first.");
     NSString *wal = _snapshot.copiedWAL ? WQLocalized(@" and its -wal file") : @"";
@@ -1274,10 +1448,12 @@ static int wq_sqlite_edit_authorizer(void *__unused context, int action, const c
 
 - (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath
 {
+    if (!_loading && !_error && _tableRows.count && indexPath.row > 0)
+        return [_tableRows[(NSUInteger)indexPath.section] inlineCellInTable:tableView row:(NSUInteger)indexPath.row - 1 query:_findQuery];
     UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"t"]
         ?: [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleValue1 reuseIdentifier:@"t"];
     UIListContentConfiguration *c = [UIListContentConfiguration valueCellConfiguration];
-    cell.accessoryType = UITableViewCellAccessoryNone;
+    cell.selectionStyle = UITableViewCellSelectionStyleNone;
     if (_loading) {
         c.text = WQLocalizedNullable(@"Copying and opening…");
     } else if (_error) {
@@ -1288,29 +1464,53 @@ static int wq_sqlite_edit_authorizer(void *__unused context, int action, const c
         c.text = WQLocalizedNullable(@"No tables");
         c.textProperties.color = UIColor.secondaryLabelColor;
     } else {
-        NSDictionary *table = _tables[(NSUInteger)indexPath.row];
+        NSDictionary *table = _tables[(NSUInteger)indexPath.section];
         BOOL view = [table[@"type"] isEqualToString:@"view"];
         c.text = table[@"name"];
+        c.textProperties.font = WQEditorFont(UIFontWeightSemibold, NO, NO);
+        NSAttributedString *highlight = WQEditorHighlighted(c.text, _findQuery);
+        if (highlight) c.attributedText = highlight;
         c.image = [UIImage systemImageNamed:view ? @"eye" : @"tablecells"];
         NSNumber *count = _counts[table[@"name"]];
-        c.secondaryText = view ? WQLocalized(@"view") : (count ? WQLocalizedFormat(@"%@ rows", count) : @"…");
-        cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+        c.secondaryText = view ? WQLocalized(@"view") : (count ? WQLocalizedFormat(@"%@ rows", count) : nil);
     }
     cell.contentConfiguration = c;
     return cell;
 }
 
+- (void)tableView:(UITableView *)tableView willDisplayCell:(UITableViewCell *)cell forRowAtIndexPath:(NSIndexPath *)path
+{
+    if (!_saving && !_loading && !_error && path.row > 0 && (NSUInteger)path.section < _tableRows.count)
+        [_tableRows[(NSUInteger)path.section] displayInlineRow:(NSUInteger)path.row - 1];
+}
+
 - (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath
 {
     [tableView deselectRowAtIndexPath:indexPath animated:YES];
-    if (!_snapshot || (NSUInteger)indexPath.row >= _tables.count) return;
-    NSDictionary *table = _tables[(NSUInteger)indexPath.row];
-    NSString *name = table[@"name"];
-    WQSQLiteRowsViewController *rows = [table[@"type"] isEqualToString:@"table"]
-        ? [[WQSQLiteRowsViewController alloc] initWithSnapshot:_snapshot table:name]
-        : [[WQSQLiteRowsViewController alloc] initWithSnapshot:_snapshot sql:[@"SELECT * FROM " stringByAppendingString:wq_sqlite_quote_identifier(name)]
-                                                         title:name exportName:name limit:0];
-    [self.navigationController pushViewController:rows animated:YES];
+    if (!_saving && !self.mutatingRows && indexPath.row > 0 && (NSUInteger)indexPath.section < _tableRows.count)
+        [_tableRows[(NSUInteger)indexPath.section] editInlineRow:(NSUInteger)indexPath.row - 1];
+}
+
+- (UISwipeActionsConfiguration *)tableView:(UITableView *)tableView
+    trailingSwipeActionsConfigurationForRowAtIndexPath:(NSIndexPath *)indexPath
+{
+    if (_saving || self.mutatingRows || indexPath.row == 0 || (NSUInteger)indexPath.section >= _tableRows.count) return nil;
+    return [_tableRows[(NSUInteger)indexPath.section] swipeForInlineRow:(NSUInteger)indexPath.row - 1];
+}
+
+- (UIContextMenuConfiguration *)tableView:(UITableView *)tableView
+    contextMenuConfigurationForRowsAtIndexPaths:(NSArray<NSIndexPath *> *)paths point:(CGPoint)point
+{
+    NSIndexPath *path = paths.firstObject;
+    if (_saving || paths.count != 1 || (NSUInteger)path.section >= _tableRows.count) return nil;
+    WQSQLiteRowsViewController *rows = _tableRows[(NSUInteger)path.section];
+    if (path.row > 0) return [rows contextMenuForInlineRow:(NSUInteger)path.row - 1];
+    return [UIContextMenuConfiguration configurationWithIdentifier:nil previewProvider:nil
+        actionProvider:^UIMenu *(NSArray<UIMenuElement *> *__unused suggested) {
+        UIAction *csv = [UIAction actionWithTitle:WQLocalized(@"CSV") image:[UIImage systemImageNamed:@"square.and.arrow.up"]
+            identifier:nil handler:^(UIAction *__unused action) { [rows exportCSV:nil]; }];
+        return [UIMenu menuWithChildren:@[csv]];
+    }];
 }
 
 @end

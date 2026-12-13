@@ -100,6 +100,8 @@ static void TestKeyedArchiveUIDs(void)
     id uid = plist[@"$top"][@"root"];
     WQCheck(uid != nil);
     WQCheck(WQPlistIsKeyedArchiveUID(uid));
+    NSNumber *index = WQPlistArchiveUIDIndex(uid);
+    WQCheck(index != nil && index.unsignedIntegerValue < [plist[@"$objects"] count]);
     WQCheck(!WQPlistIsKeyedArchiveUID(@"plain string"));
     WQCheck(!WQPlistIsKeyedArchiveUID(@1));
 
@@ -213,10 +215,69 @@ static void TestFractionalDates(void)
     WQCheck(WQPHasFractionalDate(@{@"a": @[@{@"b": fraction}]}));
 }
 
+static void TestDecodedPayloads(void)
+{
+    NSString *json = @"{\"allocationId\":\"example\",\"treatment\":\"C\",\"shouldRecordTrigger\":true,\"n\":18446744073709551615}";
+    NSData *data = [json dataUsingEncoding:NSUTF8StringEncoding];
+    NSString *base64 = [data base64EncodedStringWithOptions:0];
+    NSData *wrappedData = [base64 dataUsingEncoding:NSUTF8StringEncoding];
+    for (id original in @[data, base64, wrappedData]) {
+        NSDictionary *payload = WQPDecodedPayload(original);
+        WQCheck(payload != nil && [payload[@"json"] boolValue]);
+        NSString *display = WQPDisplayPayload(payload);
+        WQCheck([display containsString:@"18446744073709551615"]);
+        WQCheck([display containsString:@"\n"]);
+        WQCheck(WQPEncodePayload(payload, original, display, display) == original);
+        WQCheck(WQPEncodePayload(payload, original, display, @"{") == nil);
+        NSString *edited = [display stringByReplacingOccurrencesOfString:@"true" withString:@"false"];
+        id result = WQPEncodePayload(payload, original, display, edited);
+        WQCheck(result != nil);
+        WQCheck([result isKindOfClass:NSData.class] == [original isKindOfClass:NSData.class]);
+        WQCheck([WQPDecodedPayload(result)[@"text"] isEqual:edited]);
+        for (NSNumber *format in @[@(NSPropertyListBinaryFormat_v1_0), @(NSPropertyListXMLFormat_v1_0)]) {
+            id saved = RoundTrip(result, (NSPropertyListFormat)format.unsignedIntegerValue);
+            WQCheck([saved isEqual:result]);
+        }
+    }
+    WQCheck(WQPDecodedPayload(@"ordinary text!") == nil);
+    WQCheck(WQPDecodedPayload(@"AAAA") == nil);
+    WQCheck(WQPDecodedPayload(@"YWJj!") == nil);
+    WQCheck(WQPDecodedPayload(@"YR==") == nil); // noncanonical pad bits
+    NSDictionary *plain = WQPDecodedPayload(@"aGVsbG8=");
+    WQCheck([plain[@"text"] isEqual:@"hello"]);
+    WQCheck([WQPEncodePayload(plain, @"aGVsbG8=", @"hello", @"world") isEqual:@"d29ybGQ="]);
+    NSDictionary *wrapped = WQPDecodedPayload(@"aGVs\nbG8=");
+    WQCheck([wrapped[@"text"] isEqual:@"hello"]);
+    WQCheck([WQPEncodePayload(wrapped, @"aGVs\nbG8=", @"hello", @"hello") isEqual:@"aGVs\nbG8="]);
+    NSDictionary *unpadded = WQPDecodedPayload(@"aGVsbG8");
+    WQCheck([WQPEncodePayload(unpadded, @"aGVsbG8", @"hello", @"world") isEqual:@"d29ybGQ"]);
+    NSString *large = [@"x" stringByPaddingToLength:416041 withString:@"x" startingAtIndex:0];
+    NSData *largeData = [[NSString stringWithFormat:@"{\"value\":\"%@\"}", large] dataUsingEncoding:NSUTF8StringEncoding];
+    WQCheck(WQPDecodedPayload(largeData) != nil);
+    WQCheck(WQPDecodedPayload([NSMutableData dataWithLength:WQPMaxDecodedPayloadBytes + 1]) == nil);
+}
+
+static void TestPayloadSearch(void)
+{
+    NSString *json = @"{\"nested\":\"unique search needle\",\"enabled\":true}";
+    NSData *data = [json dataUsingEncoding:NSUTF8StringEncoding];
+    NSString *encoded = [data base64EncodedStringWithOptions:0];
+    WQCheck(WQPValueMatchesSearch(data, @"NEEDLE"));
+    WQCheck(WQPValueMatchesSearch(encoded, @"needle"));
+    WQCheck(WQPValueMatchesSearch(@{@"outer": @[@{@"inner": encoded}]}, @"needle"));
+    WQCheck(WQPValueMatchesSearch(@{@"outer": @[@{@"inner": encoded}]}, @"INNER"));
+    WQCheck(!WQPValueMatchesSearch(@{@"outer": @[@{@"inner": encoded}]}, @"missing"));
+    WQCheck(WQPValueMatchesSearch(@YES, @"true"));
+    WQCheck(WQPValueMatchesSearch(@"café", @"CAFE"));
+    WQCheck(WQPValueMatchesSearch(@"any", @""));
+}
+
 int main(void)
 {
     @autoreleasepool {
         TestInputLimits();
+        TestDecodedPayloads();
+        TestPayloadSearch();
         TestNodeCount();
         TestFractionalDates();
         TestPreviewAndSerializedLimits();

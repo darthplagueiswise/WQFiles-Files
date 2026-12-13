@@ -1308,3 +1308,13 @@
 "Show at the Top" = "一番上に表示";
 "App containers" = "アプリのコンテナ";
 "App extension containers" = "アプリ機能拡張のコンテナ";
+
+"%@%@%@" = "%@%@%@";
+"Previous Page" = "Previous Page";
+"Next Page" = "Next Page";
+"No readable UTF-8 in this page" = "No readable UTF-8 in this page";
+"Empty file" = "Empty file";
+"0x0 – 0x%llX" = "0x0 – 0x%llX";
+"Copy Encoded Value" = "Copy Encoded Value";
+"Open as Text" = "Open as Text";
+"Font Size" = "Font Size";
