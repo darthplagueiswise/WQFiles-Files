@@ -32,6 +32,8 @@ static void check(BOOL ok, NSString *name)
 }
 static void run(NSString *argument, int expected)
 {
+    fprintf(stderr, "RUN: %s\n", argument.UTF8String);
+    fflush(stderr);
     NSTask *task = [NSTask new];
     task.executableURL = [NSURL fileURLWithPath:NSProcessInfo.processInfo.arguments[0]];
     task.arguments = @[argument];
