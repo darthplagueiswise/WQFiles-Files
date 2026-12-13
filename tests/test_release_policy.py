@@ -8,10 +8,10 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 class ReleasePolicyTests(unittest.TestCase):
-    def test_info_plist_declares_documented_ios_15_minimum(self):
+    def test_info_plist_declares_documented_ios_26_minimum(self):
         with (ROOT / "Info.plist").open("rb") as plist_file:
             info = plistlib.load(plist_file)
-        self.assertEqual(info["MinimumOSVersion"], "15.0")
+        self.assertEqual(info["MinimumOSVersion"], "26.0")
 
     def test_launch_gate_admits_ios_15(self):
         source = (ROOT / "main.m").read_text(encoding="utf-8")
