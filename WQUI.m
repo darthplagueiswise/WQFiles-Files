@@ -1345,12 +1345,15 @@ WQPrismPalette *wq_prism_palette(BOOL dark)
     return self;
 }
 
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
 - (void)traitCollectionDidChange:(UITraitCollection *)previous
 {
     [super traitCollectionDidChange:previous];
     if (!previous) return;
     if (previous.userInterfaceStyle != self.traitCollection.userInterfaceStyle) [self updateColors];
 }
+#pragma clang diagnostic pop
 
 - (void)updateColors
 {

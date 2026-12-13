@@ -6037,12 +6037,15 @@ static NSArray<UIColor *> *WQPrismTone(NSString *tone)
     return self;
 }
 
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
 - (void)traitCollectionDidChange:(UITraitCollection *)previous
 {
     [super traitCollectionDidChange:previous];
     if (previous && (previous.userInterfaceStyle != self.traitCollection.userInterfaceStyle ||
                      previous.displayScale != self.traitCollection.displayScale)) [self updateBorder];
 }
+#pragma clang diagnostic pop
 
 - (void)updateBorder
 {
@@ -6134,11 +6137,14 @@ static NSArray<UIColor *> *WQPrismTone(NSString *tone)
     NSString *_tone;
 }
 
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
 - (void)traitCollectionDidChange:(UITraitCollection *)previous
 {
     [super traitCollectionDidChange:previous];
     if (previous && previous.userInterfaceStyle != self.traitCollection.userInterfaceStyle) [self updateTint];
 }
+#pragma clang diagnostic pop
 
 - (void)updateTint
 {

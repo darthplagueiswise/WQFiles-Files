@@ -1702,12 +1702,15 @@ static BOOL wq_dir_size_cancellable(NSString *dir, NSString *taskID, WQScanCance
     }
 }
 
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
 - (void)traitCollectionDidChange:(UITraitCollection *)previous
 {
     [super traitCollectionDidChange:previous];
     if (previous && previous.horizontalSizeClass != self.traitCollection.horizontalSizeClass)
         [self scanTaskChanged:nil];
 }
+#pragma clang diagnostic pop
 
 // Pull to refresh: rescan the containers instead of reusing the shared scan,
 // and look for the app name database again if it wasn't found before.

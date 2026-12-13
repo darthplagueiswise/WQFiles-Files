@@ -682,12 +682,15 @@ static NSString *WQCacheSelectionKey(WQCacheItem *item)
     }
 }
 
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
 - (void)traitCollectionDidChange:(UITraitCollection *)previous
 {
     [super traitCollectionDidChange:previous];
     if (previous && previous.horizontalSizeClass != self.traitCollection.horizontalSizeClass)
         [self scanTaskChanged:nil];
 }
+#pragma clang diagnostic pop
 
 - (void)viewWillAppear:(BOOL)animated
 {
