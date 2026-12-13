@@ -21,11 +21,13 @@ on:
 env:
   MINIMUM_IOS_VERSION: '26.0'
   FINAL_IPA: 'WQFiles.ipa'
+  WQ_TEST_TIMEOUT: '300'
 
 jobs:
   build-ipa:
     name: Build & Validate WQFiles.ipa
     runs-on: macos-26 # iOS 26.0 SDK requires Xcode 26+ on macOS 26 (or self-hosted runner with iOS 26 SDK)
+    timeout-minutes: 60
 
     steps:
       - name: Checkout repository
