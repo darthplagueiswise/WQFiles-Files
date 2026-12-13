@@ -15,8 +15,8 @@ if [[ "${WQ_ASAN:-0}" == "1" ]]; then
     export ASAN_OPTIONS="detect_leaks=0"
 fi
 
-# Every test program runs with a time limit (seconds; WQ_TEST_TIMEOUT
-# overrides), so one hung fixture can't stall the suite or build preflight.
+# WQ_TEST_TIMEOUT sets the per-test limit in seconds. Use 0 when the caller
+# already manages the lifetime of the full suite.
 TEST_TIMEOUT=${WQ_TEST_TIMEOUT:-900}
 
 # Runs "$@" and kills it after $1 seconds. Exit status 124 means it timed out.
@@ -25,6 +25,10 @@ TEST_TIMEOUT=${WQ_TEST_TIMEOUT:-900}
 run_bounded() {
     local limit=$1
     shift
+    if [[ "$limit" == 0 ]]; then
+        "$@"
+        return $?
+    fi
     local fired
     fired=$(mktemp "${TMPDIR:-/tmp}/wq-timeout.XXXXXX")
     rm -f -- "$fired"

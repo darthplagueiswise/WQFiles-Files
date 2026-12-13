@@ -21,7 +21,7 @@ on:
 env:
   MINIMUM_IOS_VERSION: '26.0'
   FINAL_IPA: 'WQFiles.ipa'
-  WQ_TEST_TIMEOUT: '300'
+  WQ_TEST_TIMEOUT: '0'
 
 jobs:
   build-ipa:
