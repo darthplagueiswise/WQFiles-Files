@@ -329,9 +329,17 @@ between them.
 
 ### Viewers and editors
 
-- **Plist editor**: browse dictionaries and arrays, edit values by type
-  (switches for booleans, numbers, text, dates, data as hex), add, delete,
-  rename and reorder. Saves in the file's own format (binary or XML).
+- **Plist editor**: expand dictionaries, arrays and recognized embedded
+  values inline. Search keys, values and decoded content. Edit values by type,
+  add, delete, rename and reorder. Saves in the file's own format.
+- **JSON Fields and JSON Text**: expand and search fields or open the complete
+  source in a paginated text editor. Source edits are validated before saving.
+- **Base64, Protobuf and MessagePack**: inspect and edit recognized payloads
+  while preserving their encoding. Protobuf accepts compatible type definitions.
+- **Binary inspectors**: view supported LevelDB SSTables, FlatBuffers, LMDB,
+  BinaryCookies, ExecuTorch, Hermes, WebKit cache and CoreServicesStore records.
+  See the [structured editor audit](docs/structured-editor-audit.md) for format
+  limits and examples.
 - **Hex viewer and editor**: any file size (read in pages), go to offset,
   find hex bytes or text, overwrite bytes in place. Changed bytes are
   highlighted until saved; the file size never changes.
@@ -350,8 +358,9 @@ between them.
   system player. WQ Files streams the file to the player, so playback starts
   right away; formats that can't stream this way are copied to WQ Files'
   temporary folder first.
-- **Text and images**: text is editable, images render, plists can also be
-  edited as XML text. Syntax colors (up to 1 MB) for XML/plist, JSON, YAML,
+- **Text and images**: edit text with search and Go to Line across pages.
+  Images render in the viewer. Plists can also be edited as XML text.
+  Syntax colors (up to 1 MB) for XML/plist, JSON, YAML,
   INI/TOML, CSS, SQL, Markdown, C/Objective-C, Swift, JavaScript/TypeScript,
   Java/Kotlin, Go, Rust, Python, shell, Ruby and Lua.
 

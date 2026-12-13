@@ -186,6 +186,8 @@ class StagedBuildTests(unittest.TestCase):
             project.mkdir()
             for name in ("build.sh", "Info.plist", "entitlements.plist", "WQShortcuts.swift"):
                 shutil.copy2(ROOT / name, project / name)
+            (project / "vendor" / "yyjson").mkdir(parents=True)
+            shutil.copy2(ROOT / "vendor" / "yyjson" / "LICENSE", project / "vendor" / "yyjson" / "LICENSE")
             (project / "icons").mkdir()
             for name in ("AppIcon1024.png", "AppIcon1024-dark.png", "AppIcon1024-tinted.png"):
                 (project / "icons" / name).write_bytes(b"fixture icon")
@@ -204,6 +206,8 @@ class StagedBuildTests(unittest.TestCase):
         project.mkdir()
         for name in ("build.sh", "Info.plist", "entitlements.plist", "WQShortcuts.swift"):
             shutil.copy2(ROOT / name, project / name)
+        (project / "vendor" / "yyjson").mkdir(parents=True)
+        shutil.copy2(ROOT / "vendor" / "yyjson" / "LICENSE", project / "vendor" / "yyjson" / "LICENSE")
         (project / "icons").mkdir()
         for name in ("AppIcon1024.png", "AppIcon1024-dark.png", "AppIcon1024-tinted.png"):
             (project / "icons" / name).write_bytes(b"fixture icon")
@@ -270,7 +274,7 @@ class StagedBuildTests(unittest.TestCase):
 
     def test_compiles_for_the_info_plist_minimum_os(self):
         # Executable policy check: the deployment target build.sh actually
-        # passes to clang must equal the documented 15.0 and Info.plist.
+        # passes to clang must equal the documented 26.0 and Info.plist.
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             final = root / "out" / "WQFiles.ipa"
@@ -286,9 +290,9 @@ class StagedBuildTests(unittest.TestCase):
             arguments = (root / "clang-args").read_text(encoding="utf-8").splitlines()
             with (ROOT / "Info.plist").open("rb") as plist_file:
                 minimum = plistlib.load(plist_file)["MinimumOSVersion"]
-            self.assertEqual(minimum, "15.0")
+            self.assertEqual(minimum, "26.0")
             targets = [a for a in arguments if a.startswith("-miphoneos-version-min=")]
-            self.assertEqual(targets, ["-miphoneos-version-min=15.0"])
+            self.assertEqual(targets, ["-miphoneos-version-min=26.0"])
 
     def test_success_publishes_only_a_validated_zip(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -309,6 +313,7 @@ class StagedBuildTests(unittest.TestCase):
                 self.assertIn("Payload/WQFiles.app/WQFiles", archive.namelist())
                 self.assertIn("Payload/WQFiles.app/Info.plist", archive.namelist())
                 self.assertIn("Payload/WQFiles.app/Assets.car", archive.namelist())
+                self.assertIn("Payload/WQFiles.app/yyjson-LICENSE.txt", archive.namelist())
                 # Every version's notes ship in the app (Settings → Release Notes).
                 notes = sorted(path.name for path in ROOT.glob("RELEASE_NOTES_*.md"))
                 self.assertTrue(notes)

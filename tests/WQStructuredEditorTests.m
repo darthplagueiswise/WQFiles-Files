@@ -94,14 +94,9 @@ static void testMisleadingExtensionsAndLiteralSearch(void)
     assert(detect(Bytes(0x1f, 0x8b, 0x08, 0x00, 0x00), @"pb") == WQOpenHex);
     assert(detect(Bytes(0, 0, 0, 24, 'f','t','y','p','i','s','o','m'), @"data") == WQOpenMedia);
     assert(detect(Bytes(0, 0, 0, 24, 'f','t','y','p','a','v','i','f'), @"mp4") == WQOpenImage);
-    uint8_t sqlite[512] = "SQLite format 3";
-    sqlite[16] = 2;
-    sqlite[18] = sqlite[19] = 1;
-    sqlite[21] = 64;
-    sqlite[22] = sqlite[23] = 32;
+    const char sqlite[] = "SQLite format 3";
     assert(detect([NSData dataWithBytes:sqlite length:sizeof(sqlite)], @"plist") == WQOpenSQLite);
-    assert(detect([NSData dataWithBytes:sqlite length:16], @"plist") == WQOpenBinaryReadOnly);
-    assert(detect(Bytes(0x37,0x7f,6,0x82,0,0,0,0), @"sqlite") == WQOpenBinaryReadOnly);
+    assert(detect(Bytes(0x37,0x7f,6,0x82,0,0,0,0), @"sqlite") == WQOpenHex);
     for (NSNumber *format in @[@(NSPropertyListXMLFormat_v1_0), @(NSPropertyListBinaryFormat_v1_0)]) {
         NSData *plist = [NSPropertyListSerialization dataWithPropertyList:@{@"ios_feature": @YES}
             format:format.unsignedIntegerValue options:0 error:NULL];

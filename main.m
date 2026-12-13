@@ -357,7 +357,17 @@ static UIColor *wq_syntax_color(WQSyntaxKind kind)
     }
     UIBarButtonItem *share = [[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemAction
                                                                            target:self action:@selector(share:)];
-    UIMenu *options = [UIMenu menuWithChildren:@[WQEditorFontMenu(^{
+    UIAction *sqlite = [UIAction actionWithTitle:WQLocalizedNullable(@"SQLite Viewer")
+        image:[UIImage systemImageNamed:@"tablecells"] identifier:nil handler:^(UIAction *__unused action) {
+            WQFileViewController *owner = weakSelf;
+            [owner confirmLeaveThen:^{
+                UINavigationController *nav = owner.navigationController;
+                [nav popViewControllerAnimated:NO];
+                wq_open_file(nav, owner->_path, owner.readOnly, WQOpenSQLite);
+            }];
+        }];
+    UIMenu *options = self.picture ? [UIMenu menuWithChildren:@[sqlite]] :
+        [UIMenu menuWithChildren:@[sqlite, WQEditorFontMenu(^{
         WQFileViewController *owner = weakSelf;
         if (!owner) return;
         owner->_textView.font = WQEditorFont(UIFontWeightRegular, YES, NO);
@@ -368,7 +378,7 @@ static UIColor *wq_syntax_color(WQSyntaxKind kind)
     _findButton = [[UIBarButtonItem alloc] initWithImage:[UIImage systemImageNamed:@"magnifyingglass"]
         style:UIBarButtonItemStylePlain target:self action:@selector(findText:)];
     _findButton.enabled = NO;
-    self.navigationItem.rightBarButtonItems = self.picture ? @[share] : @[share, more, _findButton];
+    self.navigationItem.rightBarButtonItems = self.picture ? @[share, more] : @[share, more, _findButton];
     _textView.text = WQLocalizedNullable(@"Loading…");
     [self load];
 }
@@ -4007,6 +4017,12 @@ static NSString *wq_sqlite_set_key(NSString *path)
                     WQItem *latest = currentItem();
                     if (owner && latest) wq_open_file(owner.navigationController, latest.path, owner.readOnly, WQOpenAuto);
                 }] atIndex:0];
+            [actions addObject:[UIAction actionWithTitle:WQLocalizedNullable(@"SQLite Viewer")
+                image:[UIImage systemImageNamed:@"tablecells"] identifier:nil handler:^(UIAction *__unused action) {
+                    WQDirViewController *owner = weakSelf;
+                    WQItem *latest = currentItem();
+                    if (owner && latest) wq_open_file(owner.navigationController, latest.path, owner.readOnly, WQOpenSQLite);
+                }]];
             NSArray<WQInspector *> *inspectors = wq_inspectors_in(wq_inspectors_folder(), NULL);
             for (WQInspector *inspector in inspectors) {
                 if (![inspector matchesFileName:current.name]) continue;

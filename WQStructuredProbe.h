@@ -20,17 +20,6 @@ static inline BOOL WQProbeSQLiteHeader(NSData *head)
     return WQProbeMagic(head, 0, "SQLite format 3\0", 16);
 }
 
-static inline BOOL WQProbeValidSQLite(NSData *head, unsigned long long size)
-{
-    if (head.length < 100) return NO;
-    const uint8_t *b = head.bytes;
-    NSUInteger page = (NSUInteger)b[16] << 8 | b[17];
-    if (page == 1) page = 65536;
-    return page >= 512 && page <= 65536 && !(page & (page - 1)) && size >= page &&
-        (b[18] == 1 || b[18] == 2) && (b[19] == 1 || b[19] == 2) &&
-        b[21] == 64 && b[22] == 32 && b[23] == 32;
-}
-
 static inline BOOL WQProbePlist(NSData *head, NSString *text, NSString *ext)
 {
     if (WQProbeMagic(head, 0, "bplist00", 8)) return YES;
@@ -47,10 +36,10 @@ static inline WQOpenMode WQProbeStructured(NSData *head, unsigned long long size
 {
     *result = nil;
     if (!head.length) return WQOpenText;
-    if (WQProbeSQLiteHeader(head)) return WQProbeValidSQLite(head, size) ? WQOpenSQLite : WQOpenBinaryReadOnly;
+    if (WQProbeSQLiteHeader(head)) return WQOpenSQLite;
     if (WQProbeMagic(head, 0, "\x37\x7f\x06\x82", 4) || WQProbeMagic(head, 0, "\x37\x7f\x06\x83", 4) ||
         WQProbeMagic(head, 0, "\xd9\xd5\x05\xf9\x20\xa1\x63\xd7", 8))
-        return WQOpenBinaryReadOnly;
+        return WQOpenHex;
 
     const uint8_t *bytes = head.bytes;
     BOOL bmff = WQProbeMagic(head, 4, "ftyp", 4);
