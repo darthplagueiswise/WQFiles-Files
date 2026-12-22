@@ -1,4 +1,3 @@
-#import "WQTextSupport.h"
 //
 //  WQPlistEditorSupport.h
 //  WQ Files
@@ -74,15 +73,31 @@ static inline NSString *WQPlistFormatName(NSPropertyListFormat format)
     }
 }
 
-static inline NSString *WQPBoundedStringPreview(NSString *value)
+// `suffixFormat` is " … (%lu chars)" in the user's language (the editor
+// passes WQLocalized of it; this header has no translations). The cut leaves
+// room for the translated suffix, so the preview stays within the limit.
+static inline NSString *WQPBoundedStringPreviewLocalized(NSString *value, NSString *empty, NSString *suffixFormat)
 {
-    if (value.length == 0) return @"(empty)";
+    if (value.length == 0) return empty;
     if (value.length <= WQPMaxDisplayedStringCharacters) return value;
 
-    NSString *suffix = [NSString stringWithFormat:@" … (%lu chars)", (unsigned long)value.length];
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wformat-nonliteral"
+    NSString *suffix = [NSString stringWithFormat:suffixFormat, (unsigned long)value.length];
+#pragma clang diagnostic pop
     NSUInteger prefixLength = suffix.length < WQPMaxDisplayedStringCharacters
         ? WQPMaxDisplayedStringCharacters - suffix.length : 0;
+    // Not inside a surrogate pair or a composed character.
+    if (prefixLength) {
+        NSRange last = [value rangeOfComposedCharacterSequenceAtIndex:prefixLength - 1];
+        if (NSMaxRange(last) > prefixLength) prefixLength = last.location;
+    }
     return [[value substringToIndex:prefixLength] stringByAppendingString:suffix];
+}
+
+static inline NSString *WQPBoundedStringPreview(NSString *value)
+{
+    return WQPBoundedStringPreviewLocalized(value, @"(empty)", @" … (%lu chars)");
 }
 
 // NSKeyedArchiver stores object references as CFKeyedArchiverUID values. They
@@ -100,20 +115,6 @@ static inline BOOL WQPlistIsKeyedArchiveUID(id value)
 }
 
 // Immutable, serializable copy of the editor's mutable document. Keyed-archive
-// A UID is an opaque Foundation value; only parse the explicit value
-// label, and leave the reference unresolved on unfamiliar representations.
-static inline NSNumber *_Nullable WQPlistArchiveUIDIndex(id value)
-{
-    if (!WQPlistIsKeyedArchiveUID(value)) return nil;
-    NSString *s = [value description];
-    NSRange marker = [s rangeOfString:@"value ="];
-    if (marker.location == NSNotFound) return nil;
-    NSScanner *scanner = [NSScanner scannerWithString:[s substringFromIndex:NSMaxRange(marker)]];
-    unsigned long long index = 0;
-    if (![scanner scanUnsignedLongLong:&index] || index > NSUIntegerMax) return nil;
-    return @(index);
-}
-
 // UID leaves are immutable and are passed through unchanged; unsupported
 // objects fail the copy instead of reaching NSPropertyListSerialization.
 static inline id _Nullable WQPlistImmutableCopy(id value, NSString *_Nullable *_Nullable errorOut)
@@ -247,217 +248,50 @@ static inline NSNumber *_Nullable WQPParseInteger(NSString *text)
     return [NSNumber numberWithUnsignedLongLong:value];
 }
 
-// Decoded payloads are a presentation layer only. The model keeps its original
-// NSString/NSData storage type, including when the bytes are UTF-8 JSON.
-enum { WQPMaxDecodedPayloadBytes = 2 * 1024 * 1024 };
-
-static inline BOOL WQPIsJSONPayload(NSData *data)
+// How the file viewer shows a file as property-list XML (review de650ed).
+// Only a real binary or XML property list qualifies: Foundation also reads
+// plain words ("hello", "42", "true") and "key = value;" text as OpenStep
+// property lists, and such a text file must stay editable text. A binary
+// property list with dates that have a fraction of a second is shown read
+// only: XML would round them on save (the plist editor keeps them). One that
+// expands past the editor's node limit, or to more than `xmlLimit` bytes of
+// XML, isn't converted (the viewer shows it as text or bytes).
+typedef NS_ENUM(NSInteger, WQPXMLView) {
+    WQPXMLViewNone = 0,
+    WQPXMLViewEditable,
+    WQPXMLViewReadOnlyDates,
+};
+static inline BOOL WQPLooksLikeStoredPlist(NSData *data)
 {
-    return data.length > 0 && data.length <= WQPMaxDecodedPayloadBytes &&
-        [NSJSONSerialization JSONObjectWithData:data options:NSJSONReadingFragmentsAllowed error:NULL] != nil;
-}
-
-static inline NSString *_Nullable WQPReadableUTF8(NSData *data)
-{
-    if (!data.length || data.length > WQPMaxDecodedPayloadBytes) return nil;
-    NSString *text = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
-    if (!text.length) return nil;
-    NSMutableCharacterSet *controls = [NSCharacterSet.controlCharacterSet mutableCopy];
-    [controls removeCharactersInString:@"\t\r\n"];
-    if ([text rangeOfCharacterFromSet:controls].location != NSNotFound) return nil;
-    return text;
-}
-
-// Strict canonical Base64 (standard or URL-safe, padded or unpadded).
-// Ignore ASCII wrapping whitespace only; never ignore arbitrary garbage.
-static inline NSData *_Nullable WQPDecodeBase64(NSString *input, BOOL *_Nullable urlSafe, BOOL *_Nullable unpadded)
-{
-    if (input.length > WQPMaxDecodedPayloadBytes * 2) return nil;
-    NSString *compact = [[input componentsSeparatedByCharactersInSet:
-        [NSCharacterSet characterSetWithCharactersInString:@" \t\r\n"]] componentsJoinedByString:@""];
-    if (compact.length < 2 || compact.length % 4 == 1) return nil;
-    BOOL url = [compact containsString:@"-"] || [compact containsString:@"_"];
-    if (url && ([compact containsString:@"+"] || [compact containsString:@"/"])) return nil;
-    NSString *standard = [[compact stringByReplacingOccurrencesOfString:@"-" withString:@"+"]
-                                   stringByReplacingOccurrencesOfString:@"_" withString:@"/"];
-    BOOL noPadding = ![standard hasSuffix:@"="] && standard.length % 4 != 0;
-    if ([standard containsString:@"="] && standard.length % 4 != 0) return nil;
-    NSString *padded = [standard stringByPaddingToLength:(standard.length + 3) / 4 * 4
-                                              withString:@"=" startingAtIndex:0];
-    NSData *data = [[NSData alloc] initWithBase64EncodedString:padded options:0];
-    if (!data.length || data.length > WQPMaxDecodedPayloadBytes ||
-        ![[data base64EncodedStringWithOptions:0] isEqualToString:padded]) return nil;
-    if (urlSafe) *urlSafe = url;
-    if (unpadded) *unpadded = noPadding || (url && ![standard hasSuffix:@"="]);
-    return data;
-}
-
-// Descriptor is transient and never inserted into a property list.
-static inline NSDictionary *_Nullable WQPDecodedPayload(id value)
-{
-    BOOL isData = [value isKindOfClass:NSData.class];
-    if (!isData && ![value isKindOfClass:NSString.class]) return nil;
-    NSString *text = isData ? WQPReadableUTF8(value) : value;
-    if (!text || text.length > WQPMaxDecodedPayloadBytes * 2) return nil;
-    NSMutableArray *layers = [NSMutableArray array];
-    BOOL json = NO;
-    while (text.length) {
-        NSData *bytes = [text dataUsingEncoding:NSUTF8StringEncoding];
-        json = WQPIsJSONPayload(bytes);
-        if (json || layers.count == 8) break;
-        BOOL url = NO, unpadded = NO;
-        NSData *decoded = WQPDecodeBase64(text, &url, &unpadded);
-        NSString *inner = decoded ? WQPReadableUTF8(decoded) : nil;
-        if (!inner) break;
-        [layers addObject:@{@"original":text, @"url":@(url), @"unpadded":@(unpadded)}];
-        text = inner;
+    const uint8_t *b = data.bytes;
+    NSUInteger n = data.length, i = 0;
+    if (n >= 8 && memcmp(b, "bplist0", 7) == 0) return YES;
+    if (n >= 3 && b[0] == 0xEF && b[1] == 0xBB && b[2] == 0xBF) i = 3;   // UTF-8 BOM
+    while (i < n && (b[i] == ' ' || b[i] == '\t' || b[i] == '\r' || b[i] == '\n')) i++;
+    static const char *const heads[] = { "<?xml", "<!DOCTYPE plist", "<plist" };
+    for (size_t h = 0; h < sizeof(heads) / sizeof(heads[0]); h++) {
+        size_t len = strlen(heads[h]);
+        if (n - i >= len && memcmp(b + i, heads[h], len) == 0) return YES;
     }
-    if (!layers.count && !json && !isData) return nil;
-    return @{@"text":text, @"json":@(json), @"base64":@(layers.count != 0),
-             @"data":@(isData), @"layers":layers};
-}
-
-static inline NSString *WQPPayloadKind(NSDictionary *payload)
-{
-    if ([payload[@"base64"] boolValue])
-        return [payload[@"json"] boolValue] ? @"Base64 JSON" : @"Base64 UTF-8";
-    return [payload[@"json"] boolValue] ? @"JSON" : @"UTF-8";
-}
-
-// Indent JSON by changing whitespace outside strings only. Never parse and
-// reserialize its objects: duplicate keys, number lexemes and escapes survive.
-static inline NSString *WQPDisplayPayload(NSDictionary *payload)
-{
-    NSString *source = payload[@"text"];
-    if (![payload[@"json"] boolValue] || source.length > 64 * 1024) return source;
-    NSMutableString *out = [NSMutableString string];
-    NSUInteger depth = 0;
-    BOOL quoted = NO, escaped = NO;
-    for (NSUInteger i = 0; i < source.length; i++) {
-        unichar c = [source characterAtIndex:i];
-        if (quoted) {
-            [out appendFormat:@"%C", c];
-            if (escaped) escaped = NO;
-            else if (c == '\\') escaped = YES;
-            else if (c == '"') quoted = NO;
-            continue;
-        }
-        if (c == '"') { quoted = YES; [out appendString:@"\""]; continue; }
-        if (c == ' ' || c == '\t' || c == '\r' || c == '\n') continue;
-        if (c == '{' || c == '[') {
-            [out appendFormat:@"%C", c];
-            depth++;
-        } else if (c == '}' || c == ']') {
-            if (depth) depth--;
-            if (![out hasSuffix:@"{"] && ![out hasSuffix:@"["]) {
-                [out appendString:@"\n"];
-                for (NSUInteger j = 0; j < MIN(depth, 40); j++) [out appendString:@"  "];
-            }
-            [out appendFormat:@"%C", c];
-            continue;
-        } else if (c == ',') {
-            [out appendString:@","];
-        } else if (c == ':') {
-            [out appendString:@": "];
-            continue;
-        } else {
-            [out appendFormat:@"%C", c];
-            continue;
-        }
-        // No blank line for empty arrays/objects; trailing spaces are harmless.
-        NSUInteger next = i + 1;
-        while (next < source.length && [[NSCharacterSet whitespaceAndNewlineCharacterSet]
-                                        characterIsMember:[source characterAtIndex:next]]) next++;
-        if (next < source.length && [source characterAtIndex:next] != '}' &&
-            [source characterAtIndex:next] != ']') {
-            [out appendString:@"\n"];
-            for (NSUInteger j = 0; j < MIN(depth, 40); j++) [out appendString:@"  "];
-        }
-        if (out.length > WQPMaxDecodedPayloadBytes) return source;
-    }
-    return out;
-}
-
-static inline NSString *WQPEncodeBase64Layer(NSData *bytes, NSDictionary *layer)
-{
-    NSString *encoded = [bytes base64EncodedStringWithOptions:0];
-    if ([layer[@"url"] boolValue])
-        encoded = [[encoded stringByReplacingOccurrencesOfString:@"+" withString:@"-"]
-                            stringByReplacingOccurrencesOfString:@"/" withString:@"_"];
-    if ([layer[@"unpadded"] boolValue])
-        encoded = [encoded stringByTrimmingCharactersInSet:[NSCharacterSet characterSetWithCharactersInString:@"="]];
-    // Keep separators from a line-wrapped Base64 string at their original columns.
-    NSString *old = layer[@"original"];
-    NSCharacterSet *spaces = [NSCharacterSet characterSetWithCharactersInString:@" \t\r\n"];
-    NSMutableString *wrapped = [NSMutableString string];
-    NSUInteger i = 0, j = 0;
-    while (i < old.length) {
-        NSRange gap = [old rangeOfCharacterFromSet:spaces options:0 range:NSMakeRange(i, old.length - i)];
-        if (gap.location == NSNotFound) break;
-        NSUInteger n = MIN(gap.location - i, encoded.length - j);
-        [wrapped appendString:[encoded substringWithRange:NSMakeRange(j, n)]];
-        j += n;
-        i = gap.location;
-        while (i < old.length && [spaces characterIsMember:[old characterAtIndex:i]]) i++;
-        if (i == old.length) {
-            [wrapped appendString:[encoded substringFromIndex:j]];
-            j = encoded.length;
-        }
-        [wrapped appendString:[old substringWithRange:NSMakeRange(gap.location, i - gap.location)]];
-    }
-    [wrapped appendString:[encoded substringFromIndex:j]];
-    return wrapped;
-}
-
-// Encode on every valid edit. A no-op returns the original bytes/string exactly.
-static inline id _Nullable WQPEncodePayload(NSDictionary *payload, id original,
-                                            NSString *initialText, NSString *text)
-{
-    if ([text isEqualToString:initialText]) return original;
-    if (text.length > WQPMaxDecodedPayloadBytes) return nil;
-    NSData *bytes = [text dataUsingEncoding:NSUTF8StringEncoding];
-    if (!bytes || bytes.length > WQPMaxDecodedPayloadBytes) return nil;
-    if ([payload[@"json"] boolValue] && !WQPIsJSONPayload(bytes)) return nil;
-    NSString *result = text;
-    for (NSDictionary *layer in [payload[@"layers"] reverseObjectEnumerator]) {
-        result = WQPEncodeBase64Layer(bytes, layer);
-        bytes = [result dataUsingEncoding:NSUTF8StringEncoding];
-        if (bytes.length > WQPMaxDecodedPayloadBytes * 2) return nil;
-    }
-    return [payload[@"data"] boolValue] ? (id)bytes : result;
-}
-
-// Match full decoded values (not their truncated cell previews), dictionary
-// keys, scalar values and descendants. Never mutate the model while searching.
-static inline BOOL WQPTextMatches(NSString *text, NSString *query)
-{
-    return !query.length || WQEditorMatchRange(text, query, NSMakeRange(0, text.length)).location != NSNotFound;
-}
-
-static inline BOOL WQPValueMatchesSearch(id value, NSString *query)
-{
-    if (!query.length) return YES;
-    if ([value isKindOfClass:NSDictionary.class]) {
-        for (NSString *key in (NSDictionary *)value) {
-            if (WQPTextMatches(key, query) || WQPValueMatchesSearch(value[key], query)) return YES;
-        }
-        return NO;
-    }
-    if ([value isKindOfClass:NSArray.class]) {
-        for (id child in (NSArray *)value)
-            if (WQPValueMatchesSearch(child, query)) return YES;
-        return NO;
-    }
-    NSDictionary *payload = WQPDecodedPayload(value);
-    if (payload && WQPTextMatches(payload[@"text"], query)) return YES;
-    if ([value isKindOfClass:NSString.class]) return WQPTextMatches(value, query);
-    if ([value isKindOfClass:NSNumber.class]) {
-        if (CFGetTypeID((__bridge CFTypeRef)value) == CFBooleanGetTypeID())
-            return WQPTextMatches([value boolValue] ? @"true YES" : @"false NO", query);
-        return WQPTextMatches([value stringValue], query);
-    }
-    if ([value isKindOfClass:NSDate.class]) return WQPTextMatches(WQPDateText(value), query);
     return NO;
+}
+static inline WQPXMLView WQPXMLViewFor(NSData *data, NSUInteger xmlLimit, NSString *_Nullable *_Nullable outXML,
+                                       NSPropertyListFormat *_Nullable outFormat)
+{
+    if (outXML) *outXML = nil;
+    if (!WQPLooksLikeStoredPlist(data)) return WQPXMLViewNone;
+    NSPropertyListFormat format = 0;
+    id plist = [NSPropertyListSerialization propertyListWithData:data options:0 format:&format error:nil];
+    if (!plist || (format != NSPropertyListBinaryFormat_v1_0 && format != NSPropertyListXMLFormat_v1_0)) return WQPXMLViewNone;
+    NSUInteger budget = WQPMaxEditableNodes;
+    if (!WQPCountNodes(plist, &budget)) return WQPXMLViewNone;
+    NSData *xml = [NSPropertyListSerialization dataWithPropertyList:plist format:NSPropertyListXMLFormat_v1_0 options:0 error:nil];
+    if (!xml || xml.length > xmlLimit) return WQPXMLViewNone;
+    NSString *text = [[NSString alloc] initWithData:xml encoding:NSUTF8StringEncoding];
+    if (!text) return WQPXMLViewNone;
+    if (outXML) *outXML = text;
+    if (outFormat) *outFormat = format;
+    return format == NSPropertyListBinaryFormat_v1_0 && WQPHasFractionalDate(plist) ? WQPXMLViewReadOnlyDates : WQPXMLViewEditable;
 }
 
 NS_ASSUME_NONNULL_END

@@ -25,6 +25,11 @@
 // That folder doesn't exist on iOS 27.0.1, which made Crash Logs "limited".
 static NSArray<NSString *> *WQCacheCrashLogCandidates(void)
 {
+    // Mobile's Library is refused on iOS 15-18 (hotd0g reaches only some of it
+    // on iOS 27), and the osanalytics system group is outside both escapes on
+    // iOS 26. Trying them there costs a hotd0g grant that cannot succeed, so
+    // the section is left out as the README describes.
+    if (!WQCacheCrashLogsReachableForVersion(NSProcessInfo.processInfo.operatingSystemVersion.majorVersion)) return @[];
     return @[@"/private/var/mobile/Library/Logs/CrashReporter",
              @"/private/var/containers/Shared/SystemGroup/systemgroup.com.apple.osanalytics/Library/Logs/CrashReporter"];
 }
@@ -51,6 +56,7 @@ static NSArray<NSString *> *WQCacheCrashLogCandidates(void)
 @property (nonatomic) BOOL tempKnown;
 @property (nonatomic) BOOL limited;
 @property (nonatomic) BOOL crashLogs;
+@property (nonatomic) BOOL wasExcluded;   // so including it again can select it
 @property (nonatomic, copy) NSString *containerPath;
 @property (nonatomic) BOOL containerIdentityKnown;
 @property (nonatomic) dev_t containerDevice;
@@ -67,6 +73,33 @@ static NSArray<NSString *> *WQCacheCrashLogCandidates(void)
 @implementation WQCacheItem
 - (unsigned long long)bytes { return self.cacheBytes + self.tempBytes; }
 @end
+
+// The rows that are counted and cleaned (review de650ed): a custom target
+// inside another row of the same app in `items` (the app's caches and tmp,
+// or another custom folder) is left out, its bytes are in that row's
+// already. Targets saved before overlaps were refused can still overlap.
+static NSArray<WQCacheItem *> *WQCacheWithoutCovered(NSArray<WQCacheItem *> *items)
+{
+    NSMutableArray<WQCacheItem *> *kept = [NSMutableArray new];
+    for (WQCacheItem *item in items) {
+        BOOL covered = NO;
+        if (item.customRelative) {
+            for (WQCacheItem *other in items) {
+                if (other == item || other.crashLogs || ![other.containerPath isEqualToString:item.containerPath]) continue;
+                if (!other.customRelative) {
+                    for (NSString *folder in WQCacheBuiltInRelatives())
+                        if (WQCacheRelativeInside(item.customRelative, folder)) covered = YES;
+                } else if (![other.customRelative isEqualToString:item.customRelative] &&
+                           WQCacheRelativeInside(item.customRelative, other.customRelative)) {
+                    covered = YES;
+                }
+                if (covered) break;
+            }
+        }
+        if (!covered) [kept addObject:item];
+    }
+    return kept;
+}
 
 static void WQCacheSelectionCategories(NSArray<WQCacheItem *> *items,
                                        BOOL *hasApps,
@@ -129,8 +162,10 @@ static NSString *WQCacheCustomPaths(NSArray<WQCacheItem *> *items)
 {
     NSMutableArray *paths = [NSMutableArray new];
     for (WQCacheItem *item in items) {
-        if (item.customRelative)
-            [paths addObject:[NSString stringWithFormat:@"%@ · %@", item.bundleID, item.customRelative]];
+        if (!item.customRelative.length) continue;
+        NSString *owner = item.bundleID.length ? item.bundleID : item.name;
+        [paths addObject:owner.length ? [NSString stringWithFormat:@"%@ · %@", owner, item.customRelative]
+                                      : item.customRelative];
     }
     return [paths componentsJoinedByString:@"\n"];
 }
@@ -215,13 +250,13 @@ static BOOL WQCacheRecordIdentityMatches(WQCacheTargetRecord *record, NSString *
     WQCachePathState state = WQCacheInspectPath(record.path, &st);
     if (!record.existed) {
         if (state == WQCachePathMissing) return YES;
-        if (reason) *reason = [NSString stringWithFormat:@"%@ appeared after the scan", record.path];
+        if (reason) *reason = WQLocalizedFormat(@"%@ appeared after the scan", record.path);
         return NO;
     }
     if (state != WQCachePathExisting || !record.identityKnown ||
         st.st_dev != record.device || st.st_ino != record.inode ||
         (st.st_mode & S_IFMT) != record.mode) {
-        if (reason) *reason = [NSString stringWithFormat:@"%@ changed after the scan", record.path];
+        if (reason) *reason = WQLocalizedFormat(@"%@ changed after the scan", record.path);
         return NO;
     }
     return YES;
@@ -268,11 +303,28 @@ static NSArray<NSDictionary *> *wq_cache_custom_targets(void)
     return out;
 }
 
+NSString *const WQCacheCustomTargetsChangedNotification = @"WQCacheCustomTargetsChanged";
+
+static void wq_cache_custom_targets_changed(void)
+{
+    dispatch_block_t post = ^{
+        [NSNotificationCenter.defaultCenter postNotificationName:WQCacheCustomTargetsChangedNotification object:nil];
+    };
+    if (NSThread.isMainThread) post(); else dispatch_async(dispatch_get_main_queue(), post);
+}
+
+// The stored entry for an app's target, or nil when it isn't configured.
+static NSDictionary *wq_cache_custom_target_find(NSString *bundleID, NSString *relative)
+{
+    if (!bundleID.length || !relative.length) return nil;
+    for (NSDictionary *t in wq_cache_custom_targets())
+        if ([t[@"bundle"] isEqualToString:bundleID] && [t[@"path"] isEqualToString:relative]) return t;
+    return nil;
+}
+
 BOOL wq_cache_custom_target_contains(NSString *bundleID, NSString *relative)
 {
-    for (NSDictionary *t in wq_cache_custom_targets())
-        if ([t[@"bundle"] isEqualToString:bundleID] && [t[@"path"] isEqualToString:relative]) return YES;
-    return NO;
+    return wq_cache_custom_target_find(bundleID, relative) != nil;
 }
 
 NSDictionary *wq_cache_custom_target_for_path(NSString *path)
@@ -299,15 +351,25 @@ NSDictionary *wq_cache_custom_target_for_path(NSString *path)
     return nil;
 }
 
+NSString *wq_cache_custom_target_overlap(NSString *bundleID, NSString *relative, BOOL *builtIn)
+{
+    NSMutableArray<NSString *> *others = [NSMutableArray new];
+    for (NSDictionary *t in wq_cache_custom_targets())
+        if ([t[@"bundle"] isEqualToString:bundleID] && ![t[@"path"] isEqualToString:relative]) [others addObject:t[@"path"]];
+    return WQCacheCustomOverlap(relative, others, builtIn);
+}
+
 void wq_cache_custom_target_add(NSString *bundleID, NSString *appName, NSString *container, NSString *relative, BOOL isFile,
                                 BOOL autoSelect)
 {
     if (!bundleID.length || !WQCacheCustomRelativeValid(relative) || wq_cache_custom_target_contains(bundleID, relative)) return;
+    if (wq_cache_custom_target_overlap(bundleID, relative, NULL)) return;   // the add flow explains it
     NSMutableArray *targets = [wq_cache_custom_targets() mutableCopy];
     [targets addObject:@{@"bundle": bundleID, @"app": appName ?: bundleID, @"container": container ?: @"",
                          @"path": relative, @"file": @(isFile), @"auto": @(autoSelect)}];
     [NSUserDefaults.standardUserDefaults setObject:targets forKey:kWQCacheCustomTargetsPref];
     wq_log(@"cache cleaner: added %@ of %@", relative, bundleID);
+    wq_cache_custom_targets_changed();
 }
 
 void wq_cache_custom_target_set_auto_select(NSString *bundleID, NSString *relative, BOOL autoSelect)
@@ -321,6 +383,7 @@ void wq_cache_custom_target_set_auto_select(NSString *bundleID, NSString *relati
         } else [targets addObject:t];
     }
     [NSUserDefaults.standardUserDefaults setObject:targets forKey:kWQCacheCustomTargetsPref];
+    wq_cache_custom_targets_changed();
 }
 
 void wq_cache_custom_target_remove(NSString *bundleID, NSString *relative)
@@ -329,6 +392,8 @@ void wq_cache_custom_target_remove(NSString *bundleID, NSString *relative)
     for (NSDictionary *t in wq_cache_custom_targets())
         if (!([t[@"bundle"] isEqualToString:bundleID] && [t[@"path"] isEqualToString:relative])) [targets addObject:t];
     [NSUserDefaults.standardUserDefaults setObject:targets forKey:kWQCacheCustomTargetsPref];
+    wq_log(@"cache cleaner: removed %@ of %@", relative, bundleID);
+    wq_cache_custom_targets_changed();
 }
 
 // Deletes the scanned file of a custom target: through its no-follow parent,
@@ -343,7 +408,7 @@ static BOOL WQCacheDeleteCustomFile(WQCacheTargetRecord *record, unsigned long l
     BOOL ok = YES;
     if (fstatat(parent, name, &st, AT_SYMLINK_NOFOLLOW) == 0) {
         if (!S_ISREG(st.st_mode) || st.st_dev != record.device || st.st_ino != record.inode) ok = NO;
-        else if (unlinkat(parent, name, 0) == 0) { if (freed) *freed += (unsigned long long)st.st_size; }
+        else if (unlinkat(parent, name, 0) == 0) { if (freed) *freed += wq_allocated_size(&st); }
         else ok = NO;
     } else ok = errno == ENOENT;
     close(parent);
@@ -382,6 +447,12 @@ static BOOL WQCacheValidateItem(WQCacheItem *item, NSString **reason)
             if (reason) *reason = WQLocalized(@"the scanned cache targets are incomplete");
             return NO;
         }
+        // Checked right before cleaning: a target removed since the scan
+        // (Files → Remove from Cache Cleaner) is never emptied (review de650ed).
+        if (!wq_cache_custom_target_contains(item.bundleID, item.customRelative)) {
+            if (reason) *reason = WQLocalizedFormat(@"%@ was removed from the Cache Cleaner", item.customRelative);
+            return NO;
+        }
     } else if (item.targetRecords.count != 2 || item.targets.count != 2 ||
         ![item.targets[0] isEqualToString:item.targetRecords[0].path] ||
         ![item.targets[1] isEqualToString:item.targetRecords[1].path]) {
@@ -396,17 +467,17 @@ static BOOL WQCacheValidateItem(WQCacheItem *item, NSString **reason)
     if (WQCacheInspectPath(item.containerPath, &container) != WQCachePathExisting ||
         !S_ISDIR(container.st_mode) || container.st_dev != item.containerDevice ||
         container.st_ino != item.containerInode || (container.st_mode & S_IFMT) != item.containerMode) {
-        if (reason) *reason = [NSString stringWithFormat:@"%@ changed after the scan", item.name];
+        if (reason) *reason = WQLocalizedFormat(@"%@ changed after the scan", item.name);
         return NO;
     }
     NSString *label = wq_container_label(item.containerPath);
     if (!item.bundleID.length || ![label isEqualToString:item.bundleID]) {
-        if (reason) *reason = [NSString stringWithFormat:@"%@ no longer has the scanned container identity", item.name];
+        if (reason) *reason = WQLocalizedFormat(@"%@ no longer has the scanned container identity", item.name);
         return NO;
     }
     for (WQCacheTargetRecord *record in item.targetRecords) {
         if (!WQCacheSafetyTargetMatchesContainer(record.path, item.containerPath, record.relativePath)) {
-            if (reason) *reason = [NSString stringWithFormat:@"%@ has unsafe path ancestry", record.path];
+            if (reason) *reason = WQLocalizedFormat(@"%@ has unsafe path ancestry", record.path);
             return NO;
         }
         if (!WQCacheRecordIdentityMatches(record, reason)) return NO;
@@ -551,7 +622,7 @@ static NSString *WQCacheSelectionKey(WQCacheItem *item)
     NSString *_status;   // scan / clean progress, nil when idle
     NSString *_listNote; // what the navigation prompt would say, where the tab bar covers it
     NSString *_result;   // last clean result
-    BOOL _scanning, _cleaning, _scanLimited, _cleanRequiresRescan;
+    BOOL _scanning, _cleaning, _cleanRequiresRescan;
     // A refresh asked for while cleaning runs once the cleaning has ended:
     // a scan must not replace the list (or the Stop button) under it.
     BOOL _refreshAfterClean, _rescanAfterClean;
@@ -600,6 +671,13 @@ static NSString *WQCacheSelectionKey(WQCacheItem *item)
             }
             item.targetRecords = records;
             item.targets = targets;
+            // A custom target removed since this scan is left out; one still
+            // there is selected by its current setting, not the scan's.
+            if (item.customRelative) {
+                NSDictionary *configured = wq_cache_custom_target_find(item.bundleID, item.customRelative);
+                if (!configured) continue;
+                item.customAutoSelect = [configured[@"auto"] boolValue];
+            }
             // A scan that just finished here selects what can be cleaned, as
             // up to 0.9.10 (#67); historical results (restored after a
             // restart, or finished elsewhere) never restore a destructive
@@ -616,9 +694,16 @@ static NSString *WQCacheSelectionKey(WQCacheItem *item)
     _scanning = _scanTask.running;
     _status = _scanning ? (_scanTask.paused ? WQLocalized(@"Scan paused") :
         (_scanTask.status.length ? WQLocalized(_scanTask.status) : WQLocalized(@"Scan queued; previous results kept"))) :
-        (_scanTask.status.length ? WQLocalized(_scanTask.status) : ([result[@"note"] isKindOfClass:NSString.class] ? result[@"note"] : nil));
+        (_scanTask.status.length ? WQLocalized(_scanTask.status) :
+         // An empty note (a clean scan) is no note: it must not hide the
+         // freed space or the selection summary (as in WQApps.m).
+         ([result[@"note"] isKindOfClass:NSString.class] && [result[@"note"] length] ? result[@"note"] : nil));
     NSString *prompt = nil;
-    if (_scanTask.finishedAt) {
+    // While a scan runs, the date of the last one reads like this scan's:
+    // the status row shows the scan instead. Paused, the old results (and
+    // their date) are what the list shows, so the line comes back.
+    BOOL activelyScanning = _scanning && !_scanTask.paused;
+    if (_scanTask.finishedAt && !activelyScanning) {
         NSString *date = [NSDateFormatter localizedStringFromDate:_scanTask.finishedAt dateStyle:NSDateFormatterShortStyle timeStyle:NSDateFormatterShortStyle];
         prompt = WQLocalizedFormat(@"Last scanned %@ · Pull to refresh", date);
     }
@@ -626,7 +711,7 @@ static NSString *WQCacheSelectionKey(WQCacheItem *item)
     // The iPad's tab bar sits where the prompt is drawn: the list shows it then.
     BOOL covered = wq_tab_bar_covers_prompt(self);
     if (covered) self.navigationItem.prompt = nil;
-    else if (prompt) self.navigationItem.prompt = prompt;
+    else if (prompt || activelyScanning) self.navigationItem.prompt = prompt;
     _listNote = covered ? prompt : nil;
     if (!_scanning) [self.refreshControl endRefreshing];
     [self.tableView reloadData];
@@ -667,6 +752,8 @@ static NSString *WQCacheSelectionKey(WQCacheItem *item)
     _scanTask = [WQScanTask taskNamed:@"clean"];
     [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(scanTaskChanged:) name:WQScanTaskChangedNotification object:_scanTask];
     [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(storeIconsChanged:) name:WQStoreIconsChangedNotification object:nil];
+    [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(excludedAppsChanged) name:WQExcludedAppsChangedNotification object:nil];
+    [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(customTargetsChanged) name:WQCacheCustomTargetsChangedNotification object:nil];
     // A resized iPad window moves the tab bar between top and bottom, and
     // with it the place for the "Last scanned" line.
     if (@available(iOS 17.0, *)) {
@@ -682,15 +769,12 @@ static NSString *WQCacheSelectionKey(WQCacheItem *item)
     }
 }
 
-#pragma clang diagnostic push
-#pragma clang diagnostic ignored "-Wdeprecated-declarations"
 - (void)traitCollectionDidChange:(UITraitCollection *)previous
 {
     [super traitCollectionDidChange:previous];
     if (previous && previous.horizontalSizeClass != self.traitCollection.horizontalSizeClass)
         [self scanTaskChanged:nil];
 }
-#pragma clang diagnostic pop
 
 - (void)viewWillAppear:(BOOL)animated
 {
@@ -718,14 +802,60 @@ static NSString *WQCacheSelectionKey(WQCacheItem *item)
 
 - (void)rebuildVisibleItems
 {
-    if (!_query.length) {
-        _visibleItems = _items;
-        return;
+    // Excluded apps (Settings → Excluded Apps) are neither shown nor cleaned:
+    // Clean takes the selected rows, so theirs are deselected here.
+    NSMutableArray<WQCacheItem *> *shown = [NSMutableArray new];
+    for (WQCacheItem *it in _items) {
+        if (!it.crashLogs && wq_app_excluded(it.bundleID)) {
+            it.selected = NO;
+            it.wasExcluded = YES;
+            continue;
+        }
+        if (_query.length && ![it.name localizedCaseInsensitiveContainsString:_query] &&
+            !(it.bundleID && [it.bundleID localizedCaseInsensitiveContainsString:_query])) continue;
+        [shown addObject:it];
     }
-    _visibleItems = [_items filteredArrayUsingPredicate:[NSPredicate predicateWithBlock:^BOOL(WQCacheItem *it, NSDictionary *__unused b) {
-        return [it.name localizedCaseInsensitiveContainsString:self->_query] ||
-               (it.bundleID && [it.bundleID localizedCaseInsensitiveContainsString:self->_query]);
-    }]];
+    _visibleItems = shown;
+}
+
+// Files → Add to / Remove from Cache Cleaner, or its selection setting,
+// while this screen has results: a removed target's row goes, one switched
+// to selecting by hand is no longer selected, and one switched to Always
+// Select isn't selected implicitly (only a new scan does that).
+- (void)customTargetsChanged
+{
+    if (_cleaning) return;
+    NSMutableArray<WQCacheItem *> *kept = [NSMutableArray new];
+    for (WQCacheItem *it in _items) {
+        if (it.customRelative) {
+            NSDictionary *configured = wq_cache_custom_target_find(it.bundleID, it.customRelative);
+            if (!configured) continue;
+            BOOL autoSelect = [configured[@"auto"] boolValue];
+            if (it.customAutoSelect && !autoSelect) it.selected = NO;
+            it.customAutoSelect = autoSelect;
+        }
+        [kept addObject:it];
+    }
+    _items = kept;
+    [self rebuildVisibleItems];
+    [self.tableView reloadData];
+    [self updateButtons];   // the only selected row may just have gone
+}
+
+- (void)excludedAppsChanged
+{
+    for (WQCacheItem *it in _items) {
+        if (!it.wasExcluded || it.crashLogs || wq_app_excluded(it.bundleID)) continue;
+        // Included again: selected as a fresh scan would select it, which
+        // keeps a row the user unchecked by hand unchecked (the same rule as
+        // in scanTaskChanged).
+        it.wasExcluded = NO;
+        it.selected = !it.limited && (!it.customRelative || it.customAutoSelect) &&
+            ![_handDeselected containsObject:WQCacheSelectionKey(it)];
+    }
+    [self rebuildVisibleItems];
+    [self.tableView reloadData];
+    [self updateButtons];
 }
 
 - (void)updateSearchResultsForSearchController:(UISearchController *)searchController
@@ -880,7 +1010,6 @@ static NSString *WQCacheSelectionKey(WQCacheItem *item)
     _scanning = YES;
     _scanProgress = 0;
     _scanBytes = 0;
-    _scanLimited = NO;
     _cleanRequiresRescan = NO;
     _result = nil;
     [self updateButtons];
@@ -999,10 +1128,14 @@ static NSString *WQCacheSelectionKey(WQCacheItem *item)
                         if (WQCacheSafetyTargetMatchesContainer(full, c, relative)) {
                             if (isFile) {
                                 struct stat fst;
-                                if (lstat(full.fileSystemRepresentation, &fst) == 0 && S_ISREG(fst.st_mode)) {
-                                    bytes = (unsigned long long)fst.st_size;
+                                // errno only means something when lstat itself failed:
+                                // a target that is a folder now is not "missing".
+                                int found = lstat(full.fileSystemRepresentation, &fst);
+                                int lstatError = found == 0 ? 0 : errno;
+                                if (found == 0 && S_ISREG(fst.st_mode)) {
+                                    bytes = wq_allocated_size(&fst);
                                     state = WQCacheMeasurementKnown;
-                                } else if (errno == ENOENT) state = WQCacheMeasurementMissing;
+                                } else if (lstatError == ENOENT) state = WQCacheMeasurementMissing;
                             } else {
                                 state = WQCacheMeasureDirectory(full, taskID, cancellation, &bytes);
                                 if (state == WQCacheMeasurementCancelled) return;
@@ -1041,7 +1174,8 @@ static NSString *WQCacheSelectionKey(WQCacheItem *item)
                     item.limited = YES;
                     missingIdentities++;
                 }
-                item.selected = !item.limited;
+                item.wasExcluded = wq_app_excluded(bid);
+                item.selected = !item.limited && !item.wasExcluded;
                 [items addObject:item];
             }
         }
@@ -1118,7 +1252,7 @@ static NSString *WQCacheSelectionKey(WQCacheItem *item)
         if (crashState == WQCacheMeasurementLimited || crash > 0) {
             WQCacheItem *logs = [WQCacheItem new];
             logs.name = WQLocalized(@"Crash Logs");
-            NSArray<NSString *> *folders = safeCrashPath ? crashPaths : @[crashPath];
+            NSArray<NSString *> *folders = safeCrashPath ? crashPaths : crashPath ? @[crashPath] : @[];
             logs.targets = folders;
             logs.cacheBytes = crash;
             logs.cacheKnown = crashState != WQCacheMeasurementLimited;
@@ -1199,11 +1333,15 @@ static NSString *WQCacheSelectionKey(WQCacheItem *item)
 {
     if (section == 0 || !_items.count) return nil;
     NSUInteger shown = self.visibleItems.count;
-    NSUInteger appCount = 0;
-    for (WQCacheItem *item in _items) if (!item.crashLogs) appCount++;
+    if (_query.length) return WQLocalizedFormat(@"%lu of %lu", (unsigned long)shown, (unsigned long)_items.count);
+    NSUInteger appCount = 0, customCount = 0;
+    for (WQCacheItem *item in _items) {
+        if (item.customRelative) customCount++;
+        else if (!item.crashLogs) appCount++;
+    }
+    if (customCount) return WQLocalizedFormat(@"%lu items", (unsigned long)_items.count);
     if (!appCount) return WQLocalized(@"Crash Logs");
-    return _query.length ? WQLocalizedFormat(@"%lu of %lu", (unsigned long)shown, (unsigned long)_items.count)
-                         : WQLocalizedFormat(@"%lu apps and extensions", (unsigned long)appCount);
+    return WQLocalizedFormat(@"%lu apps and extensions", (unsigned long)appCount);
 }
 
 - (NSString *)tableView:(UITableView *)tableView titleForFooterInSection:(NSInteger)section
@@ -1225,7 +1363,9 @@ static NSString *WQCacheSelectionKey(WQCacheItem *item)
             ?: [[WQSummaryCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:@"summary"];
         unsigned long long total = 0, selected = 0;
         NSUInteger n = 0;
-        for (WQCacheItem *it in _items) { total += it.bytes; if (it.selected) { selected += it.bytes; n++; } }
+        // Overlapping rows count once (WQCacheWithoutCovered).
+        for (WQCacheItem *it in WQCacheWithoutCovered(_items)) total += it.bytes;
+        for (WQCacheItem *it in WQCacheWithoutCovered([self selectedItems])) { selected += it.bytes; n++; }
         BOOL busy = _scanning || _cleaning;
         cell.captionLabel.text = busy ? (_cleaning ? WQLocalized(@"Cleaning") : WQLocalized(@"Scanning")) : WQLocalized(@"Reclaimable");
         if (busy) [cell.spinner startAnimating]; else [cell.spinner stopAnimating];
@@ -1289,6 +1429,10 @@ static NSString *WQCacheSelectionKey(WQCacheItem *item)
     // Not during a scan or clean: the browser would show a tree that changes underneath it.
     if (indexPath.section == 0 || _scanning || _cleaning) return nil;
     WQCacheItem *item = self.visibleItems[(NSUInteger)indexPath.row];
+    // Rows restored from a damaged journal can lack targets; the menu indexes
+    // them without the validation that cleaning does, so refuse it here.
+    if (item.targets.count == 0) return nil;
+    if (!item.customRelative && !item.crashLogs && item.targets.count != 2) return nil;
     __weak typeof(self) weakSelf = self;
     return [UIContextMenuConfiguration configurationWithIdentifier:nil previewProvider:nil
                                                     actionProvider:^UIMenu *(NSArray<UIMenuElement *> *__unused suggested) {
@@ -1326,6 +1470,15 @@ static NSString *WQCacheSelectionKey(WQCacheItem *item)
                 [weakSelf openFolder:caches.stringByDeletingLastPathComponent.stringByDeletingLastPathComponent title:item.name];
             }]];
         }
+        if (item.bundleID.length && !item.crashLogs) {
+            NSString *bundleID = item.bundleID;
+            // The app's name, not a custom target's: Exclude covers all its rows.
+            NSString *appName = item.customRelative ? (wq_display_name(bundleID) ?: bundleID) : item.name;
+            UIAction *exclude = [UIAction actionWithTitle:WQLocalizedNullable(@"Exclude") image:[UIImage systemImageNamed:@"eye.slash"] identifier:nil
+                                                  handler:^(UIAction *__unused a) { wq_set_app_excluded(bundleID, appName, YES); }];
+            exclude.subtitle = WQLocalized(@"Hide in Apps and the Cache Cleaner");
+            [actions addObject:exclude];
+        }
         if (item.bundleID.length) {
             NSString *bundleID = item.bundleID;
             [actions insertObject:[UIAction actionWithTitle:WQLocalizedNullable(@"Copy Bundle ID") image:[UIImage systemImageNamed:@"tag"]
@@ -1341,9 +1494,15 @@ static NSString *WQCacheSelectionKey(WQCacheItem *item)
 // Select Automatically on/off for an added folder/file; on also selects it now.
 - (void)toggleAutoSelect:(WQCacheItem *)item
 {
-    item.customAutoSelect = !item.customAutoSelect;
-    wq_cache_custom_target_set_auto_select(item.bundleID ?: @"", item.customRelative ?: @"", item.customAutoSelect);
-    if (item.customAutoSelect && !item.limited) item.selected = YES;
+    BOOL on = !item.customAutoSelect;
+    // The change notice updates every Cleaner, this one included: off
+    // takes back a selection that was only automatic.
+    wq_cache_custom_target_set_auto_select(item.bundleID ?: @"", item.customRelative ?: @"", on);
+    if (item.customAutoSelect != on) {   // no notice came (nothing was saved)
+        if (!on) item.selected = NO;
+        item.customAutoSelect = on;
+    }
+    if (on && !item.limited) item.selected = YES;
     [self.tableView reloadData];
     [self updateButtons];
 }
@@ -1389,17 +1548,26 @@ static NSString *WQCacheSelectionKey(WQCacheItem *item)
     [self setStatus:WQLocalizedNullable(@"Stopping after the current item…")];
 }
 
+- (NSArray<WQCacheItem *> *)selectedItems
+{
+    NSMutableArray<WQCacheItem *> *selected = [NSMutableArray new];
+    for (WQCacheItem *item in _items) if (item.selected) [selected addObject:item];
+    return selected;
+}
+
 - (void)confirmClean
 {
     if (wq_refuse_if_deleting_off(self)) return;
-    NSMutableArray<WQCacheItem *> *selected = [NSMutableArray new];
-    for (WQCacheItem *item in _items) if (item.selected) [selected addObject:item];
-    [self confirmCleanItems:selected];
+    [self confirmCleanItems:[self selectedItems]];
 }
 
 - (void)confirmCleanItems:(NSArray<WQCacheItem *> *)selected
 {
     if (wq_refuse_if_deleting_off(self) || !selected.count || _scanning || _cleaning) return;
+    // A folder inside another selected row is emptied with that row: it
+    // isn't counted or cleaned on its own, which also keeps the parent's
+    // purge from stopping the clean as "changed after the scan".
+    selected = WQCacheWithoutCovered(selected);
     unsigned long long sel = 0;
     for (WQCacheItem *item in selected) sel += item.bytes;
     if (selected.count == 1 && selected.firstObject.crashLogs) {
@@ -1426,7 +1594,7 @@ static NSString *WQCacheSelectionKey(WQCacheItem *item)
 
 - (void)clean
 {
-    [self cleanItems:[_items filteredArrayUsingPredicate:[NSPredicate predicateWithFormat:@"selected == YES"]]];
+    [self cleanItems:WQCacheWithoutCovered([self selectedItems])];
 }
 
 // Cleans exactly these rows (the selection, or Crash Logs from the ⋯ menu).
@@ -1448,7 +1616,7 @@ static NSString *WQCacheSelectionKey(WQCacheItem *item)
             NSString *reason = nil;
             if (!WQCacheValidateItem(item, &reason)) {
                 allOk = NO;
-                validationFailure = validationFailure ?: [NSString stringWithFormat:@"%@ (%@)", item.name, reason ?: @"identity changed"];
+                validationFailure = validationFailure ?: [NSString stringWithFormat:@"%@ (%@)", item.name, reason ?: WQLocalized(@"identity changed")];
                 wq_log(@"clean: refusing %@ because %@", item.name, reason ?: @"identity validation failed");
             }
         }
@@ -1456,7 +1624,6 @@ static NSString *WQCacheSelectionKey(WQCacheItem *item)
             dispatch_async(dispatch_get_main_queue(), ^{
                 self->_cleaning = NO;
                 self->_cleanCancellation = nil;
-                self->_scanLimited = YES;
                 self->_cleanRequiresRescan = YES;
                 self->_status = nil;
                 BOOL rescanned = [self rescanAfterClean:NO];
@@ -1471,6 +1638,12 @@ static NSString *WQCacheSelectionKey(WQCacheItem *item)
         for (WQCacheItem *item in selected) {
             if (cancellation.isCancelled) { cancelled = YES; break; }
             i++;
+            // Excluded after it was selected (Settings → Excluded Apps while
+            // this clean waited): never cleaned.
+            if (!item.crashLogs && wq_app_excluded(item.bundleID)) {
+                wq_log(@"clean: skipping %@, excluded since it was selected", item.name);
+                continue;
+            }
             dispatch_async(dispatch_get_main_queue(), ^{
                 [self setStatus:WQLocalizedFormat(@"Cleaning %lu of %lu: %@", (unsigned long)i, (unsigned long)selected.count, item.name)];
             });
@@ -1479,7 +1652,7 @@ static NSString *WQCacheSelectionKey(WQCacheItem *item)
                 NSString *reason = nil;
                 if (!WQCacheValidateItem(item, &reason)) {
                     allOk = NO;
-                    validationFailure = [NSString stringWithFormat:@"%@ (%@)", item.name, reason ?: @"identity changed"];
+                    validationFailure = [NSString stringWithFormat:@"%@ (%@)", item.name, reason ?: WQLocalized(@"identity changed")];
                     wq_log(@"clean: stopped before %@ because %@", record.path, reason ?: @"identity validation failed");
                     break;
                 }
@@ -1510,7 +1683,6 @@ static NSString *WQCacheSelectionKey(WQCacheItem *item)
                 return;
             }
             if (validationFailure) {
-                self->_scanLimited = YES;
                 self->_cleanRequiresRescan = YES;
                 self->_status = nil;
                 BOOL rescanned = [self rescanAfterClean:NO];

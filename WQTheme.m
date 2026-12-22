@@ -4,6 +4,7 @@
 //
 
 #import "WQTheme.h"
+#import "WQThemeNaming.h"
 #import "WQUI.h"
 #import "WQAccess.h"
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
@@ -22,6 +23,7 @@ static const NSUInteger kWQThemeMaxBytes = 64 * 1024;
 @property (nonatomic, copy, readwrite) NSString *identifier, *name;
 @property (nonatomic, copy, readwrite, nullable) NSString *author;
 @property (nonatomic, readwrite) BOOL builtIn;
+@property (nonatomic, readwrite) BOOL vividCards;
 @property (nonatomic, copy, readwrite, nullable) NSDictionary<NSString *, NSArray<UIColor *> *> *tiles;
 @property (nonatomic, strong) WQThemeAppearance *dark, *light;
 @end
@@ -100,19 +102,7 @@ static WQThemeAppearance *WQThemeParseAppearance(id raw, NSString *which, NSStri
 
 static NSString *WQThemeIdentifier(NSString *name)
 {
-    NSMutableString *id_ = [NSMutableString new];
-    for (NSUInteger i = 0; i < name.length; i++) {
-        unichar c = [name characterAtIndex:i];
-        if ((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')) [id_ appendFormat:@"%C", c];
-        else if (c >= 'A' && c <= 'Z') [id_ appendFormat:@"%C", (unichar)(c + 32)];
-        else if (id_.length && ![id_ hasSuffix:@"-"]) [id_ appendString:@"-"];
-    }
-    while ([id_ hasSuffix:@"-"]) [id_ deleteCharactersInRange:NSMakeRange(id_.length - 1, 1)];
-    // "Default" and "Color" are the built-in choices' ids: a theme file with
-    // such a name would be saved and listed but could never be the active one.
-    if ([id_ isEqualToString:WQThemeDefault] || [id_ isEqualToString:WQThemeCustomColor]) [id_ appendString:@"-theme"];
-    // Names in other scripts: a stable id from the name's hash.
-    return id_.length ? id_ : [NSString stringWithFormat:@"theme-%lx", (unsigned long)name.hash];
+    return WQThemeIdentifierForName(name, @[WQThemeDefault, WQThemeCustomColor]);
 }
 
 WQTheme *wq_theme_parse(NSData *data, NSString **errorText)
@@ -154,6 +144,7 @@ WQTheme *wq_theme_parse(NSData *data, NSString **errorText)
         theme.dark = dark ?: light;
         theme.light = light ?: dark;
         theme.tiles = tiles;
+        theme.vividCards = [json[@"cardStyle"] isEqual:@"vivid"];
     } while (0);
     if (errorText) *errorText = error;
     return theme;
@@ -165,7 +156,10 @@ static NSString *WQThemeDirectory(void)
 {
     NSString *base = NSSearchPathForDirectoriesInDomains(NSApplicationSupportDirectory, NSUserDomainMask, YES).firstObject;
     NSString *dir = [base stringByAppendingPathComponent:@"Themes"];
-    [NSFileManager.defaultManager createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        [NSFileManager.defaultManager createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
+    });
     return dir;
 }
 
@@ -226,7 +220,9 @@ WQTheme *wq_active_theme(void)
     NSString *identifier = wq_active_theme_id();
     if ([identifier isEqualToString:WQThemeDefault] || [identifier isEqualToString:WQThemeCustomColor]) return nil;
     @synchronized (WQTheme.class) {
-        if (gActiveTheme && [gActiveThemeID isEqualToString:identifier]) return gActiveTheme;
+        // Also when the file is missing (nil): otherwise every colour that is
+        // resolved looked on disk again. Any theme change clears this.
+        if ([gActiveThemeID isEqualToString:identifier]) return gActiveTheme;
     }
     BOOL builtIn = NO;
     NSString *path = WQThemePath(identifier, &builtIn);
@@ -255,6 +251,11 @@ WQTheme *wq_install_theme(NSURL *url, NSString **errorText)
     }
     WQTheme *theme = wq_theme_parse(data, errorText);
     if (!theme) return nil;
+    // Another theme whose name gives the same identifier keeps its file;
+    // one of the same name is replaced (an updated version of it).
+    NSMutableDictionary<NSString *, NSString *> *installed = [NSMutableDictionary new];
+    for (WQTheme *other in wq_installed_themes()) installed[other.identifier] = other.name;
+    theme.identifier = WQThemeInstallIdentifier(theme.name, theme.identifier, installed);
     NSString *path = [[WQThemeDirectory() stringByAppendingPathComponent:theme.identifier] stringByAppendingPathExtension:@"wqtheme"];
     if (![data writeToFile:path atomically:YES]) {
         if (errorText) *errorText = WQLocalized(@"The theme could not be saved.");
@@ -296,6 +297,7 @@ NSData *wq_theme_export_current(NSString *name)
         json[dark.boolValue ? @"dark" : @"light"] = appearance;
     }
     WQTheme *active = wq_active_theme();
+    if (active.vividCards) json[@"cardStyle"] = @"vivid";
     if (active.tiles.count) {
         NSMutableDictionary *tiles = [NSMutableDictionary new];
         [active.tiles enumerateKeysAndObjectsUsingBlock:^(NSString *tone, NSArray<UIColor *> *colors, BOOL *__unused stop) {
@@ -371,12 +373,24 @@ void wq_import_theme_url(UIViewController *host, NSURL *url)
 {
     NSString *error = nil;
     WQTheme *theme = wq_install_theme(url, &error);
-    if (!host) return;
-    if (theme) wq_alert(host, @"Theme Installed", WQVerbatim(WQLocalizedFormat(@"“%@” is now the active theme. Change it in Settings → Theme.", theme.name)));
-    else wq_alert(host, @"Not a Theme", WQVerbatim(error ?: @"?"));
+    // No screen in front yet (the file was opened while WQ Files wasn't
+    // running): the message waits for one instead of being dropped.
+    NSString *title = theme ? @"Theme Installed" : @"Not a Theme";
+    NSString *message = theme ? WQVerbatim(WQLocalizedFormat(@"“%@” is now the active theme. Change it in Settings → Theme.", theme.name))
+                              : WQVerbatim(error ?: @"?");
+    if (host) wq_alert(host, title, message);
+    else wq_alert_kept(nil, title, message);
 }
 
-typedef NS_ENUM(NSInteger, WQThemeSection) { WQThemeSectionThemes, WQThemeSectionPlain, WQThemeSectionActions, WQThemeSectionCount };
+static NSString *const kHomeLayoutKey = @"WQHomeLayout";
+
+WQHomeLayout wq_home_layout(void)
+{
+    NSInteger value = [NSUserDefaults.standardUserDefaults integerForKey:kHomeLayoutKey];
+    return value == WQHomeLayoutFlow || value == WQHomeLayoutMinimal ? value : WQHomeLayoutDefault;
+}
+
+typedef NS_ENUM(NSInteger, WQThemeSection) { WQThemeSectionThemes, WQThemeSectionHome, WQThemeSectionPlain, WQThemeSectionActions, WQThemeSectionCount };
 
 @interface WQThemeViewController : UITableViewController <UIDocumentPickerDelegate>
 @end
@@ -415,14 +429,21 @@ typedef NS_ENUM(NSInteger, WQThemeSection) { WQThemeSectionThemes, WQThemeSectio
 - (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section
 {
     if (section == WQThemeSectionThemes) return 2 + (NSInteger)_installed.count;
+    if (section == WQThemeSectionHome) return 3;
     // Plain Background, Colored Cards, and while cards are colored: Card
     // Color, plus Use Icon Colors once one is picked. Or Import + Export.
     if (section == WQThemeSectionPlain) return !wq_colored_cards() ? 2 : wq_card_color() ? 4 : 3;
     return 2;
 }
 
+- (NSString *)tableView:(UITableView *)tableView titleForHeaderInSection:(NSInteger)section
+{
+    return section == WQThemeSectionHome ? WQLocalized(@"Home") : nil;
+}
+
 - (NSString *)tableView:(UITableView *)tableView titleForFooterInSection:(NSInteger)section
 {
+    if (section == WQThemeSectionHome) return nil;
     if (section == WQThemeSectionThemes)
         return WQLocalized(@"Tap a theme to use it. Long-press or swipe a theme to share it, or to delete an imported one. Themes also color the Wi-Fi Sharing page.");
     if (section == WQThemeSectionPlain)
@@ -481,6 +502,10 @@ typedef NS_ENUM(NSInteger, WQThemeSection) { WQThemeSectionThemes, WQThemeSectio
             [swatch.layer addSublayer:g];
             cell.accessoryView = swatch;
         }
+    } else if (indexPath.section == WQThemeSectionHome) {
+        c.text = @[WQLocalized(@"Default"), WQLocalized(@"Flow"), WQLocalized(@"Minimal")][indexPath.row];
+        c.image = [UIImage systemImageNamed:@[@"square.grid.2x2", @"waveform", @"list.bullet"][indexPath.row]];
+        if (indexPath.row == wq_home_layout()) cell.accessoryType = UITableViewCellAccessoryCheckmark;
     } else if (indexPath.section == WQThemeSectionPlain && indexPath.row == 2) {
         c.text = WQLocalized(@"Card Color");
         c.secondaryText = WQLocalized(wq_card_color() ? @"One color for every card" : @"Each card in its icon's color");
@@ -532,6 +557,9 @@ typedef NS_ENUM(NSInteger, WQThemeSection) { WQThemeSectionThemes, WQThemeSectio
     [tableView deselectRowAtIndexPath:indexPath animated:YES];
     if (indexPath.section == WQThemeSectionThemes) {
         wq_set_active_theme_id([self themeIDAtRow:indexPath.row]);
+    } else if (indexPath.section == WQThemeSectionHome) {
+        [NSUserDefaults.standardUserDefaults setInteger:indexPath.row forKey:kHomeLayoutKey];
+        WQThemeChanged();
     } else if (indexPath.section == WQThemeSectionPlain && indexPath.row == 3) {
         wq_set_card_color(nil);
         [tableView reloadSections:[NSIndexSet indexSetWithIndex:WQThemeSectionPlain] withRowAnimation:UITableViewRowAnimationAutomatic];
@@ -579,7 +607,9 @@ typedef NS_ENUM(NSInteger, WQThemeSection) { WQThemeSectionThemes, WQThemeSectio
     [alert addAction:wq_alert_action(@"Export", UIAlertActionStyleDefault, ^(UIAlertAction *__unused a) {
         NSString *name = [weakAlert.textFields.firstObject.text stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
         if (!name.length) name = WQLocalized(@"My Theme");
-        if (name.length > 40) name = [name substringToIndex:40];
+        // Keep whole characters: a plain substring can split a surrogate
+        // pair and leave a name that cannot be written as UTF-8.
+        if (name.length > 40) name = [name substringWithRange:[name rangeOfComposedCharacterSequencesForRange:NSMakeRange(0, 40)]];
         NSString *dir = [NSTemporaryDirectory() stringByAppendingPathComponent:[@"WQTheme-" stringByAppendingString:NSUUID.UUID.UUIDString]];
         [NSFileManager.defaultManager createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
         NSString *file = [[dir stringByAppendingPathComponent:[name stringByReplacingOccurrencesOfString:@"/" withString:@"-"]]

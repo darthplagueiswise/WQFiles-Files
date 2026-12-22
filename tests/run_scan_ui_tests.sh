@@ -8,10 +8,10 @@ OUT=$(mktemp -d "$ROOT/.work/tests/ui.XXXXXX")
 APP="$OUT/WQScanUITests.app"
 mkdir -p "$APP"
 SDK=$(xcrun --sdk iphonesimulator --show-sdk-path)
-FLAGS=(-fobjc-arc -fmodules "-fmodules-cache-path=$OUT/modules" -target arm64-apple-ios15.0-simulator -isysroot "$SDK" -Wall -Wextra -Werror -O1)
+FLAGS=(-fobjc-arc -fmodules "-fmodules-cache-path=$OUT/modules" -target arm64-apple-ios15.0-simulator -isysroot "$SDK" -Wall -Wextra -Werror -O1 -DWQ_SCAN_UI_TESTING)
 xcrun --sdk iphonesimulator clang "${FLAGS[@]}" -Dmain=WQProductionMain -c main.m -o "$OUT/main.o"
 xcrun --sdk iphonesimulator clang "${FLAGS[@]}" -framework UIKit -framework Foundation -framework Security -framework UniformTypeIdentifiers -framework JavaScriptCore -lsqlite3 -lz \
-    WQCore.m WQAccess.m WQScanTask.m WQLocalization.m WQLaunchServices.m WQUI.m WQSharing.m WQApps.m WQCache.m WQPlistEditor.m WQHexViewer.m WQProtobuf.m WQMessagePack.m WQBase64Document.m WQEmbeddedPlist.m WQBinaryInspector.m WQRowCursor.m WQIndexedJSON.m WQJSONDocument.m vendor/yyjson/yyjson.c WQFieldsController.m WQSQLiteViewer.m WQSQLiteSave.m WQHealth.m WQTrash.m WQArchive.m WQSyntax.m WQMediaStream.m WQWebServer.m WQTheme.m WQInspector.m WQShortcuts.m WQCrash.m WQHotdog.m tests/WQScanUITests.m "$OUT/main.o" -o "$APP/WQScanUITests"
+    WQCore.m WQAccess.m WQScanTask.m WQLocalization.m WQLaunchServices.m WQUI.m WQSharing.m WQApps.m WQCache.m WQPlistEditor.m WQHexViewer.m WQSQLiteViewer.m WQSQLiteSave.m WQHealth.m WQTrash.m WQArchive.m WQSyntax.m WQMediaStream.m WQWebServer.m WQTheme.m WQInspector.m WQShortcuts.m WQCrash.m WQHotdog.m WQWindows.m tests/WQScanUITests.m "$OUT/main.o" -o "$APP/WQScanUITests"
 cat > "$APP/Info.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?><!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd"><plist version="1.0"><dict>
 <key>CFBundleIdentifier</key><string>cz.kolbi.wqfiles.scan-tests</string><key>CFBundleExecutable</key><string>WQScanUITests</string><key>CFBundleName</key><string>WQ Scan Tests</string><key>CFBundlePackageType</key><string>APPL</string><key>CFBundleVersion</key><string>1</string><key>CFBundleShortVersionString</key><string>1.0</string><key>MinimumOSVersion</key><string>15.0</string><key>LSRequiresIPhoneOS</key><true/><key>UIApplicationSceneManifest</key><dict><key>UIApplicationSupportsMultipleScenes</key><false/></dict><key>UILaunchScreen</key><dict/>
@@ -43,4 +43,60 @@ xcrun simctl launch "$WQ_SIMULATOR_UDID" "$BUNDLE" recover
 wait_marker recovery-passed
 xcrun simctl io "$WQ_SIMULATOR_UDID" screenshot "$OUT/recovered-screen.png"
 xcrun simctl terminate "$WQ_SIMULATOR_UDID" "$BUNDLE"
-printf 'UIKit navigation, reconstruction, background/foreground and relaunch checks: PASS\nArtifacts: %s\n' "$OUT"
+# Windows (#121): open, switch and close; then a relaunch brings them back.
+xcrun simctl launch "$WQ_SIMULATOR_UDID" "$BUNDLE" windows
+wait_marker switcher-shown
+sleep 1
+xcrun simctl io "$WQ_SIMULATOR_UDID" screenshot "$OUT/windows-switcher.png"
+wait_marker windows-ready
+xcrun simctl io "$WQ_SIMULATOR_UDID" screenshot "$OUT/windows-screen.png"
+xcrun simctl terminate "$WQ_SIMULATOR_UDID" "$BUNDLE"
+xcrun simctl launch "$WQ_SIMULATOR_UDID" "$BUNDLE" windows-relaunch
+wait_marker windows-passed
+xcrun simctl io "$WQ_SIMULATOR_UDID" screenshot "$OUT/windows-relaunched.png"
+xcrun simctl terminate "$WQ_SIMULATOR_UDID" "$BUNDLE"
+# Minimal Home with Favorites as rows (issue #123), for a look.
+xcrun simctl launch "$WQ_SIMULATOR_UDID" "$BUNDLE" minimal-home
+wait_marker minimal-home-shown
+xcrun simctl io "$WQ_SIMULATOR_UDID" screenshot "$OUT/minimal-home.png"
+xcrun simctl terminate "$WQ_SIMULATOR_UDID" "$BUNDLE"
+# Disk Usage: slices, Other, drilling down (#133).
+xcrun simctl launch "$WQ_SIMULATOR_UDID" "$BUNDLE" disk-usage
+wait_marker disk-usage-shown
+xcrun simctl io "$WQ_SIMULATOR_UDID" screenshot "$OUT/disk-usage.png"
+wait_marker disk-usage-progress
+xcrun simctl io "$WQ_SIMULATOR_UDID" screenshot "$OUT/disk-usage-progress.png"
+wait_marker disk-usage-done
+xcrun simctl terminate "$WQ_SIMULATOR_UDID" "$BUNDLE"
+# Import Folder over an existing folder asks and merges (#132).
+xcrun simctl launch "$WQ_SIMULATOR_UDID" "$BUNDLE" merge-folder
+wait_marker merge-asked
+xcrun simctl io "$WQ_SIMULATOR_UDID" screenshot "$OUT/merge-folder.png"
+wait_marker merge-done
+xcrun simctl terminate "$WQ_SIMULATOR_UDID" "$BUNDLE"
+# WebP opens as a picture and GIFs play (#129).
+xcrun simctl launch "$WQ_SIMULATOR_UDID" "$BUNDLE" pictures
+wait_marker pictures-shown
+xcrun simctl terminate "$WQ_SIMULATOR_UDID" "$BUNDLE"
+# The Apps list under the theme.
+xcrun simctl launch "$WQ_SIMULATOR_UDID" "$BUNDLE" apps-list
+wait_marker apps-list-shown
+xcrun simctl io "$WQ_SIMULATOR_UDID" screenshot "$OUT/apps-list.png"
+xcrun simctl terminate "$WQ_SIMULATOR_UDID" "$BUNDLE"
+# Compact List and swipe to rename (issue #127).
+xcrun simctl launch "$WQ_SIMULATOR_UDID" "$BUNDLE" compact-list
+wait_marker compact-list-shown
+xcrun simctl io "$WQ_SIMULATOR_UDID" screenshot "$OUT/compact-list.png"
+xcrun simctl terminate "$WQ_SIMULATOR_UDID" "$BUNDLE"
+# Search in the text viewer (issue #126).
+xcrun simctl launch "$WQ_SIMULATOR_UDID" "$BUNDLE" text-find
+wait_marker text-find-shown
+sleep 1
+xcrun simctl io "$WQ_SIMULATOR_UDID" screenshot "$OUT/text-find.png"
+xcrun simctl terminate "$WQ_SIMULATOR_UDID" "$BUNDLE"
+# Wi-Fi sharing uploads against the real server: the check before sending,
+# refusals that reach the browser, and a normal upload.
+xcrun simctl launch "$WQ_SIMULATOR_UDID" "$BUNDLE" wifi-upload
+wait_marker wifi-upload-done
+xcrun simctl terminate "$WQ_SIMULATOR_UDID" "$BUNDLE"
+printf 'UIKit navigation, reconstruction, background/foreground, relaunch, windows, Wi-Fi upload, text search, compact list, Apps list, picture, folder merge and disk usage checks: PASS\nArtifacts: %s\n' "$OUT"

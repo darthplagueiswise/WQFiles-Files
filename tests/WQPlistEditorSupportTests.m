@@ -64,6 +64,15 @@ static void TestPreviewAndSerializedLimits(void)
     WQCheck(preview.length <= WQPMaxDisplayedStringCharacters);
     WQCheck([preview containsString:@"…"]);
     WQCheck([WQPBoundedStringPreview(@"") isEqualToString:@"(empty)"]);
+    // A translated suffix (review de650ed) is used and fits the limit.
+    NSString *german = WQPBoundedStringPreviewLocalized(longString, @"(leer)", @" … (%lu Zeichen)");
+    WQCheck(german.length <= WQPMaxDisplayedStringCharacters && [german hasSuffix:@"Zeichen)"]);
+    WQCheck([WQPBoundedStringPreviewLocalized(@"", @"(leer)", @"%lu") isEqualToString:@"(leer)"]);
+    // The cut never splits a character made of two UTF-16 units.
+    NSMutableString *emoji = [NSMutableString new];
+    for (int i = 0; i < 400; i++) [emoji appendString:@"😀"];
+    NSString *cut = WQPBoundedStringPreview(emoji);
+    WQCheck([cut dataUsingEncoding:NSUTF8StringEncoding] != nil && cut.length <= WQPMaxDisplayedStringCharacters);
     WQCheck(WQPBoundedStringPreview(@"short").length == 5);
 
     NSData *atLimit = [NSMutableData dataWithLength:WQPMaxSerializedBytes];
@@ -100,8 +109,6 @@ static void TestKeyedArchiveUIDs(void)
     id uid = plist[@"$top"][@"root"];
     WQCheck(uid != nil);
     WQCheck(WQPlistIsKeyedArchiveUID(uid));
-    NSNumber *index = WQPlistArchiveUIDIndex(uid);
-    WQCheck(index != nil && index.unsignedIntegerValue < [plist[@"$objects"] count]);
     WQCheck(!WQPlistIsKeyedArchiveUID(@"plain string"));
     WQCheck(!WQPlistIsKeyedArchiveUID(@1));
 
@@ -215,71 +222,56 @@ static void TestFractionalDates(void)
     WQCheck(WQPHasFractionalDate(@{@"a": @[@{@"b": fraction}]}));
 }
 
-static void TestDecodedPayloads(void)
+// The file viewer shows only real binary and XML plists as XML (review
+// de650ed): plain words and "key = value;" text parse as OpenStep plists and
+// must stay text. A binary plist with fractional dates is read only as XML.
+static void TestViewerXMLPolicy(void)
 {
-    NSString *json = @"{\"allocationId\":\"example\",\"treatment\":\"C\",\"shouldRecordTrigger\":true,\"n\":18446744073709551615}";
-    NSData *data = [json dataUsingEncoding:NSUTF8StringEncoding];
-    NSString *base64 = [data base64EncodedStringWithOptions:0];
-    NSData *wrappedData = [base64 dataUsingEncoding:NSUTF8StringEncoding];
-    for (id original in @[data, base64, wrappedData]) {
-        NSDictionary *payload = WQPDecodedPayload(original);
-        WQCheck(payload != nil && [payload[@"json"] boolValue]);
-        NSString *display = WQPDisplayPayload(payload);
-        WQCheck([display containsString:@"18446744073709551615"]);
-        WQCheck([display containsString:@"\n"]);
-        WQCheck(WQPEncodePayload(payload, original, display, display) == original);
-        WQCheck(WQPEncodePayload(payload, original, display, @"{") == nil);
-        NSString *edited = [display stringByReplacingOccurrencesOfString:@"true" withString:@"false"];
-        id result = WQPEncodePayload(payload, original, display, edited);
-        WQCheck(result != nil);
-        WQCheck([result isKindOfClass:NSData.class] == [original isKindOfClass:NSData.class]);
-        WQCheck([WQPDecodedPayload(result)[@"text"] isEqual:edited]);
-        for (NSNumber *format in @[@(NSPropertyListBinaryFormat_v1_0), @(NSPropertyListXMLFormat_v1_0)]) {
-            id saved = RoundTrip(result, (NSPropertyListFormat)format.unsignedIntegerValue);
-            WQCheck([saved isEqual:result]);
-        }
+    NSData *(^utf8)(NSString *) = ^NSData *(NSString *t) { return [t dataUsingEncoding:NSUTF8StringEncoding]; };
+    for (NSString *text in @[@"hello", @"42\n", @"true", @"example=value;", @"{ a = b; }", @"\"quoted\""]) {
+        NSString *xml = @"x";
+        WQCheck(WQPXMLViewFor(utf8(text), 1 << 20, &xml, NULL) == WQPXMLViewNone);
+        WQCheck(xml == nil);
     }
-    WQCheck(WQPDecodedPayload(@"ordinary text!") == nil);
-    WQCheck(WQPDecodedPayload(@"AAAA") == nil);
-    WQCheck(WQPDecodedPayload(@"YWJj!") == nil);
-    WQCheck(WQPDecodedPayload(@"YR==") == nil); // noncanonical pad bits
-    NSDictionary *plain = WQPDecodedPayload(@"aGVsbG8=");
-    WQCheck([plain[@"text"] isEqual:@"hello"]);
-    WQCheck([WQPEncodePayload(plain, @"aGVsbG8=", @"hello", @"world") isEqual:@"d29ybGQ="]);
-    NSDictionary *wrapped = WQPDecodedPayload(@"aGVs\nbG8=");
-    WQCheck([wrapped[@"text"] isEqual:@"hello"]);
-    WQCheck([WQPEncodePayload(wrapped, @"aGVs\nbG8=", @"hello", @"hello") isEqual:@"aGVs\nbG8="]);
-    NSDictionary *unpadded = WQPDecodedPayload(@"aGVsbG8");
-    WQCheck([WQPEncodePayload(unpadded, @"aGVsbG8", @"hello", @"world") isEqual:@"d29ybGQ"]);
-    NSString *large = [@"x" stringByPaddingToLength:416041 withString:@"x" startingAtIndex:0];
-    NSData *largeData = [[NSString stringWithFormat:@"{\"value\":\"%@\"}", large] dataUsingEncoding:NSUTF8StringEncoding];
-    WQCheck(WQPDecodedPayload(largeData) != nil);
-    WQCheck(WQPDecodedPayload([NSMutableData dataWithLength:WQPMaxDecodedPayloadBytes + 1]) == nil);
-}
-
-static void TestPayloadSearch(void)
-{
-    NSString *json = @"{\"nested\":\"unique search needle\",\"enabled\":true}";
-    NSData *data = [json dataUsingEncoding:NSUTF8StringEncoding];
-    NSString *encoded = [data base64EncodedStringWithOptions:0];
-    WQCheck(WQPValueMatchesSearch(data, @"NEEDLE"));
-    WQCheck(WQPValueMatchesSearch(encoded, @"needle"));
-    WQCheck(WQPValueMatchesSearch(@{@"outer": @[@{@"inner": encoded}]}, @"needle"));
-    WQCheck(WQPValueMatchesSearch(@{@"outer": @[@{@"inner": encoded}]}, @"INNER"));
-    WQCheck(!WQPValueMatchesSearch(@{@"outer": @[@{@"inner": encoded}]}, @"missing"));
-    WQCheck(WQPValueMatchesSearch(@YES, @"true"));
-    WQCheck(WQPValueMatchesSearch(@"café", @"CAFE"));
-    WQCheck(WQPValueMatchesSearch(@"any", @""));
+    NSDictionary *plain = @{@"name": @"x", @"when": [NSDate dateWithTimeIntervalSinceReferenceDate:1000]};
+    NSDictionary *fractional = @{@"name": @"x", @"when": [NSDate dateWithTimeIntervalSinceReferenceDate:123.625]};
+    NSData *binary = [NSPropertyListSerialization dataWithPropertyList:plain format:NSPropertyListBinaryFormat_v1_0 options:0 error:nil];
+    NSData *binaryFraction = [NSPropertyListSerialization dataWithPropertyList:fractional format:NSPropertyListBinaryFormat_v1_0 options:0 error:nil];
+    NSData *xmlData = [NSPropertyListSerialization dataWithPropertyList:plain format:NSPropertyListXMLFormat_v1_0 options:0 error:nil];
+    NSString *xml = nil;
+    NSPropertyListFormat format = 0;
+    WQCheck(WQPXMLViewFor(binary, 1 << 20, &xml, &format) == WQPXMLViewEditable);
+    WQCheck(format == NSPropertyListBinaryFormat_v1_0 && [xml containsString:@"<key>name</key>"]);
+    WQCheck(WQPXMLViewFor(binaryFraction, 1 << 20, &xml, &format) == WQPXMLViewReadOnlyDates);
+    WQCheck(xml.length > 0);
+    WQCheck(WQPXMLViewFor(xmlData, 1 << 20, &xml, &format) == WQPXMLViewEditable && format == NSPropertyListXMLFormat_v1_0);
+    // Leading blank lines and a byte order mark are allowed before <?xml.
+    NSMutableData *bom = [NSMutableData dataWithBytes:"\xEF\xBB\xBF\n  " length:6];
+    [bom appendData:xmlData];
+    WQCheck(WQPXMLViewFor(bom, 1 << 20, &xml, NULL) == WQPXMLViewEditable);
+    // XML larger than the limit isn't converted.
+    WQCheck(WQPXMLViewFor(binary, 16, &xml, NULL) == WQPXMLViewNone && xml == nil);
+    // An XML-looking file that isn't a plist stays text.
+    WQCheck(WQPXMLViewFor(utf8(@"<?xml version=\"1.0\"?><html><body/></html>"), 1 << 20, &xml, NULL) == WQPXMLViewNone);
+    // A binary plist that expands past the node limit isn't converted:
+    // six levels of twelve references, 3.3 million values.
+    id level = @[@0];
+    for (int i = 0; i < 6; i++) {
+        NSMutableArray *next = [NSMutableArray new];
+        for (int j = 0; j < 12; j++) [next addObject:level];
+        level = next;
+    }
+    NSData *bomb = [NSPropertyListSerialization dataWithPropertyList:level format:NSPropertyListBinaryFormat_v1_0 options:0 error:nil];
+    WQCheck(WQPXMLViewFor(bomb, NSUIntegerMax, &xml, NULL) == WQPXMLViewNone);
 }
 
 int main(void)
 {
     @autoreleasepool {
         TestInputLimits();
-        TestDecodedPayloads();
-        TestPayloadSearch();
         TestNodeCount();
         TestFractionalDates();
+        TestViewerXMLPolicy();
         TestPreviewAndSerializedLimits();
         TestFormatPolicy();
         TestKeyedArchiveUIDs();

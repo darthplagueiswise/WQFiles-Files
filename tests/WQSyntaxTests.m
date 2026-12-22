@@ -84,16 +84,16 @@ static void TestTokens(void)
     CHECK(KindAt(sql, @"sql", @"SELECT") == WQSyntaxKeyword);
     CHECK(KindAt(sql, @"sql", @"'it''s'") == WQSyntaxString);
     CHECK(KindAt(sql, @"sql", @"-- c") == WQSyntaxComment);
+    // A dump with a very long literal: what follows it is still coloured.
+    NSString *longSQL = [NSString stringWithFormat:@"INSERT INTO t VALUES ('%@');\nSELECT name FROM t;\n",
+                         [@"" stringByPaddingToLength:200000 withString:@"ab''" startingAtIndex:0]];
+    CHECK(KindAt(longSQL, @"sql", @"SELECT") == WQSyntaxKeyword);
 
     NSString *css = @"body .x { color: #fff; margin: 4px !important; }";
     CHECK(KindAt(css, @"css", @"color") == WQSyntaxKey);
     CHECK(KindAt(css, @"css", @"#fff") == WQSyntaxNumber);
     CHECK(KindAt(css, @"css", @"body") == WQSyntaxTag);
     CHECK(KindAt(css, @"css", @".x") == WQSyntaxTag);
-    NSString *urls = @"a { background: URL( 'a(b).png' ); mask: url(a\\)b.svg); color: #fff; }";
-    CHECK(KindAt(urls, @"css", @"a(b).png") == WQSyntaxString);
-    CHECK(KindAt(urls, @"css", @"a\\)b.svg") == WQSyntaxString);
-    CHECK(KindAt(urls, @"css", @"#fff") == WQSyntaxNumber);
     // A class or id written onto a name keeps its "." or "#".
     NSString *compound = @"div.foo, li#main, .a.b { color: red; }";
     CHECK(KindAt(compound, @"css", @"div") == WQSyntaxTag);

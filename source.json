@@ -21,6 +21,69 @@
       "category": "utilities",
       "versions": [
         {
+          "version": "0.9.80",
+          "buildVersion": "143",
+          "date": "2026-12-20",
+          "size": 4250537,
+          "downloadURL": "https://github.com/kolbicz/WQFiles/releases/download/v0.9.80/WQFiles.ipa",
+          "localizedDescription": "Windows keep several places open at once, each with its own tabs. Favorites can be reordered, thumbnails load more reliably, and SQLite databases keep their -wal through copy, delete, import and restore. Many smaller fixes from a full code review.",
+          "minOSVersion": "15.0"
+        },
+        {
+          "version": "0.9.75",
+          "buildVersion": "141",
+          "date": "2026-12-18",
+          "size": 4056626,
+          "downloadURL": "https://github.com/kolbicz/WQFiles/releases/download/v0.9.75/WQFiles.ipa",
+          "localizedDescription": "App names and icons now work on the iOS 27.3 release. Choose the Search Limit, including No Limit, and Show in Folder from a search result. Delete works where only Rename did; icons stay in the app switcher; TrollStore users can update from the banner.",
+          "minOSVersion": "15.0"
+        },
+        {
+          "version": "0.9.74",
+          "buildVersion": "140",
+          "date": "2026-12-17",
+          "size": 4032978,
+          "downloadURL": "https://github.com/kolbicz/WQFiles/releases/download/v0.9.74/WQFiles.ipa",
+          "localizedDescription": "Search results like a folder (details, sorting, icons), search subfolders from the search field, path suggestions in Go to Path, copy several items at once. Sizes count space on disk; full screen on the iPhone Duo; media controls no longer open WQ Files.",
+          "minOSVersion": "15.0"
+        },
+        {
+          "version": "0.9.73",
+          "buildVersion": "139",
+          "date": "2026-12-16",
+          "size": 4009125,
+          "downloadURL": "https://github.com/kolbicz/WQFiles/releases/download/v0.9.73/WQFiles.ipa",
+          "localizedDescription": "Folders as icons, thumbnails for pictures and videos, file kinds in the list, select search results to move or delete them. Files iOS won't let you save open read-only; hotd0g setup opens by itself when it's all that's missing.",
+          "minOSVersion": "15.0"
+        },
+        {
+          "version": "0.9.72",
+          "buildVersion": "138",
+          "date": "2026-12-14",
+          "size": 3983302,
+          "downloadURL": "https://github.com/kolbicz/WQFiles/releases/download/v0.9.72/WQFiles.ipa",
+          "localizedDescription": "Cache Cleaner works on iOS 15 again, a Home button on every folder screen, Go to Path remembers your paths and jumps to the escapes' roots, Exclude takes effect on the first tap, more texts translated. New installations start with Flow.",
+          "minOSVersion": "15.0"
+        },
+        {
+          "version": "0.9.71",
+          "buildVersion": "137",
+          "date": "2026-12-13",
+          "size": 3893984,
+          "downloadURL": "https://github.com/kolbicz/WQFiles/releases/download/v0.9.71/WQFiles.ipa",
+          "localizedDescription": "Fixes hotd0g on iOS 15, which 0.9.70 broke: every folder was refused, sideloaded and with TrollStore.",
+          "minOSVersion": "15.0"
+        },
+        {
+          "version": "0.9.70",
+          "buildVersion": "136",
+          "date": "2026-12-13",
+          "size": 3890990,
+          "downloadURL": "https://github.com/kolbicz/WQFiles/releases/download/v0.9.70/WQFiles.ipa",
+          "localizedDescription": "hotd0g no longer wears out the Siri Shortcuts service, a build for TrollStore and TrollStore Lite (WQFiles-trollstore.tipa), app names on iOS 16.4, 17.3, 17.7 and 18, the Spectrum theme and Home layouts, Favorites and Exclude by long press, and hints that name the real cause when hotd0g is cut off.",
+          "minOSVersion": "15.0"
+        },
+        {
           "version": "0.9.63",
           "buildVersion": "135",
           "date": "2026-12-12",

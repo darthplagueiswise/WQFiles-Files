@@ -88,6 +88,13 @@ static NSString *gHDStatus = @"not probed yet";
 static CFAbsoluteTime gHDLastConnectFailure;
 static CFAbsoluteTime gHDLastCarrierAttempt;
 static BOOL gHDConnected;
+// Bumped by wq_hotdog_reset. A connection attempt publishes what it found
+// only if this is unchanged since it began (review Dec 19), so a probe that
+// was running when the route changed can't install a connection or a
+// failure afterwards. Guarded by wq_hd_lock.
+static uint64_t gHDConnectGeneration;
+// Why the last attempt failed, for callers that waited for it.
+static NSString *gHDLastConnectDetail;
 // The service answered the connection test (resolving a bookmark to WQ Files'
 // own temp folder) with EPERM. Seen on iOS 15.8.8 after many grants across
 // launches: it then refuses everything until it is restarted (a device
@@ -97,6 +104,9 @@ static BOOL gHDServiceRefused;
 // wq_hd_identity_check); nil when it isn't, or not checked yet.
 static NSString *gHDIdentityProblem;
 static BOOL gHDCarrierSearched;
+// The last full carrier search ran to the end and found none; cleared when
+// a carrier is installed and on reset.
+static BOOL gHDCarrierSearchFailed;
 static NSData *gCarrierBM;
 static NSString *gCarrierBlob;
 static NSMutableDictionary<NSString *, NSNumber *> *gHDFailedPaths;
@@ -162,6 +172,65 @@ static void wq_hd_clear_failures(void)
     gHDLastCarrierAttempt = 0;
     [lock unlock];
 }
+
+#pragma mark - one connection attempt at a time
+
+// Concurrent health checks, listings and grants each used to probe the
+// service on their own: two successes left two live connections, and a late
+// failure marked hotd0g disconnected after another caller had connected
+// (review Dec 19). Now one attempt runs and the others wait for its result.
+// The gate is held only to start and finish an attempt, never during the
+// XPC wait itself, and never while wq_hd_lock is held.
+static BOOL gHDConnecting;   // guarded by the gate
+
+static NSCondition *wq_hd_connect_gate(void)
+{
+    static NSCondition *gate;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ gate = [NSCondition new]; });
+    return gate;
+}
+
+static __attribute__((unused)) uint64_t wq_hd_generation(void)
+{
+    NSRecursiveLock *lock = wq_hd_lock();
+    [lock lock];
+    uint64_t generation = gHDConnectGeneration;
+    [lock unlock];
+    return generation;
+}
+
+// `settled` says what is already known: 1 connected, 0 failed recently (no
+// new attempt yet), -1 neither. It is asked again after waiting for the
+// attempt in flight, so a waiter takes that attempt's result.
+static __attribute__((unused)) BOOL wq_hd_connect_single(int (^settled)(void), BOOL (^attempt)(void))
+{
+    NSCondition *gate = wq_hd_connect_gate();
+    [gate lock];
+    while (gHDConnecting) [gate wait];
+    int known = settled();
+    if (known >= 0) {
+        [gate unlock];
+        return known == 1;
+    }
+    gHDConnecting = YES;
+    [gate unlock];
+    BOOL ok = NO;
+    @try {
+        ok = attempt();
+    } @finally {
+        [gate lock];
+        gHDConnecting = NO;
+        [gate broadcast];
+        [gate unlock];
+    }
+    return ok;
+}
+
+// Takes the current connection out (called with wq_hd_lock held) and closes
+// it (called without). Device code only; no-ops on the Mac.
+static id wq_hd_take_connection(void);
+static void wq_hd_close_connection(id connection);
 
 #pragma mark - sandbox extension primitives (resolved like worse_query does)
 
@@ -294,6 +363,29 @@ static __attribute__((unused)) NSString *wq_hd_photos_item(NSString *canonical)
 // Directory children as full paths. Kept separate so the host fixtures can
 // check that a listing is never returned as bare names (the bug that made
 // every app-container grant fail with "no token" on iOS 18.5).
+// The entries of an open folder, without "." and "..". Names are converted
+// as wq_list_each does; one that can't be (not valid UTF-8) is counted in
+// *skipped, not dropped without a word (review Dec 19). A readdir error is
+// reported in *readError instead of looking like the end of the folder.
+static __attribute__((unused)) NSArray<NSString *> *wq_hd_read_names(DIR *dir, NSUInteger *skipped, int *readError)
+{
+    NSMutableArray<NSString *> *names = [NSMutableArray array];
+    NSFileManager *fm = NSFileManager.defaultManager;
+    *skipped = 0;
+    *readError = 0;
+    for (;;) {
+        errno = 0;
+        struct dirent *entry = readdir(dir);
+        if (!entry) { *readError = errno; break; }
+        if ((entry->d_namlen == 1 && entry->d_name[0] == '.') ||
+            (entry->d_namlen == 2 && entry->d_name[0] == '.' && entry->d_name[1] == '.')) continue;
+        NSString *name = [fm stringWithFileSystemRepresentation:entry->d_name length:entry->d_namlen];
+        if (name.length) [names addObject:name];
+        else (*skipped)++;
+    }
+    return names;
+}
+
 static __attribute__((unused)) NSArray<NSString *> *wq_hd_child_paths(NSString *dir, NSArray<NSString *> *names)
 {
     NSMutableArray<NSString *> *children = [NSMutableArray arrayWithCapacity:names.count];
@@ -366,6 +458,9 @@ static uint32_t wq_bm_emit(NSData *src, NSUInteger hdr, uint32_t oldOff,
     if (oldOff == leafOldOff && leaf)
         return wq_bm_append(body, leafType, leaf.bytes, (uint32_t)leaf.length);
     NSNumber *seen = memo[@(oldOff)];
+    // An array that names itself or one it sits in (a damaged saved
+    // bookmark) would recurse until the stack ran out, on every grant.
+    if ((id)seen == (id)kCFNull) { *bad = YES; return 0; }
     if (seen) return seen.unsignedIntValue;
 
     BOOL ok = YES;
@@ -376,6 +471,7 @@ static uint32_t wq_bm_emit(NSData *src, NSUInteger hdr, uint32_t oldOff,
 
     uint32_t newOff;
     if (type == 0x0601) {
+        memo[@(oldOff)] = (id)kCFNull;   // being emitted
         NSMutableArray *children = [NSMutableArray array];
         for (uint32_t i = 0; i + 4 <= len; i += 4) {
             uint32_t c = wq_bm_read32(src, base + 8 + i, &ok);
@@ -487,6 +583,107 @@ static __attribute__((unused)) NSData *wq_bm_rebuild(NSData *src, uint32_t key, 
     uint32_t total = OSSwapHostToLittleInt32((uint32_t)out.length);
     [out replaceBytesInRange:NSMakeRange(4, 4) withBytes:&total length:4];
     return out;
+}
+
+// The same bookmark without its sandbox extensions (keys 0xf080 read-write,
+// 0xf081 read-only). On iOS 16, siriactionsd consumes the extension in every
+// bookmark it resolves and never releases it: after about 240 the kernel logs
+// "exhausted sandbox memory capacity; may be leaking extensions" and the
+// daemon refuses everything until it restarts. Our carrier (WQ Files' own
+// Documents) and the probe (our tmp) carry one; the daemon needs neither to
+// resolve a FileProvider item or to answer. Unchanged when there is none.
+static __attribute__((unused)) NSData *wq_bm_without_extensions(NSData *src)
+{
+    BOOL ok = YES;
+    uint32_t hdr = wq_bm_read32(src, 12, &ok);
+    if (!ok || hdr < 16 || hdr > src.length) return src;
+    if (wq_bm_key_offset(src, hdr, 0xf080) == UINT32_MAX && wq_bm_key_offset(src, hdr, 0xf081) == UINT32_MAX) return src;
+    NSMutableArray *tocIDs = [NSMutableArray array], *tocEntries = [NSMutableArray array];
+    uint32_t tocOff = wq_bm_read32(src, hdr, &ok);
+    int guard = 0;
+    while (tocOff && ok && guard++ < 8) {
+        NSUInteger t = hdr + tocOff;
+        uint32_t tid = wq_bm_read32(src, t + 8, &ok), next = wq_bm_read32(src, t + 12, &ok);
+        uint32_t count = wq_bm_read32(src, t + 16, &ok);
+        if (!ok || count > 256) return src;
+        NSMutableArray *ents = [NSMutableArray array];
+        for (uint32_t i = 0; i < count; i++) {
+            NSUInteger e = t + 20 + i * 12;
+            uint32_t k = wq_bm_read32(src, e, &ok), o = wq_bm_read32(src, e + 4, &ok);
+            if (!ok) return src;
+            if (k == 0xf080 || k == 0xf081) continue;
+            [ents addObject:@[@(k), @(o)]];
+        }
+        [tocIDs addObject:@(tid)];
+        [tocEntries addObject:ents];
+        tocOff = next;
+    }
+    if (!tocIDs.count) return src;
+    NSMutableData *body = [NSMutableData data];
+    uint32_t zero = 0;
+    [body appendBytes:&zero length:4];
+    NSMutableDictionary *memo = [NSMutableDictionary dictionary];
+    BOOL bad = NO;
+    NSMutableArray *newEntries = [NSMutableArray array];
+    for (NSArray *ents in tocEntries) {
+        NSMutableArray *ne = [NSMutableArray array];
+        for (NSArray *kv in ents) {
+            uint32_t n = wq_bm_emit(src, hdr, [kv[1] unsignedIntValue], body, memo, UINT32_MAX, nil, 0, &bad);
+            if (bad) return src;
+            [ne addObject:@[kv[0], @(n)]];
+        }
+        [newEntries addObject:ne];
+    }
+    NSMutableArray *tocOffsets = [NSMutableArray array];
+    for (NSUInteger i = 0; i < newEntries.count; i++) {
+        while (body.length % 4) { uint8_t z = 0; [body appendBytes:&z length:1]; }
+        [tocOffsets addObject:@(body.length)];
+        NSArray *ne = newEntries[i];
+        uint32_t count = (uint32_t)ne.count, size = 20 + count * 12 - 8;
+        uint32_t magic = 0xfffffffe, tid = [tocIDs[i] unsignedIntValue], next = 0, v;
+        v = OSSwapHostToLittleInt32(size);  [body appendBytes:&v length:4];
+        v = OSSwapHostToLittleInt32(magic); [body appendBytes:&v length:4];
+        v = OSSwapHostToLittleInt32(tid);   [body appendBytes:&v length:4];
+        v = OSSwapHostToLittleInt32(next);  [body appendBytes:&v length:4];
+        v = OSSwapHostToLittleInt32(count); [body appendBytes:&v length:4];
+        for (NSArray *kv in ne) {
+            v = OSSwapHostToLittleInt32([kv[0] unsignedIntValue]); [body appendBytes:&v length:4];
+            v = OSSwapHostToLittleInt32([kv[1] unsignedIntValue]); [body appendBytes:&v length:4];
+            v = 0; [body appendBytes:&v length:4];
+        }
+    }
+    for (NSUInteger i = 0; i + 1 < tocOffsets.count; i++) {
+        uint32_t nextOff = OSSwapHostToLittleInt32([tocOffsets[i + 1] unsignedIntValue]);
+        [body replaceBytesInRange:NSMakeRange([tocOffsets[i] unsignedIntValue] + 12, 4) withBytes:&nextOff length:4];
+    }
+    uint32_t firstTOC = OSSwapHostToLittleInt32([tocOffsets[0] unsignedIntValue]);
+    [body replaceBytesInRange:NSMakeRange(0, 4) withBytes:&firstTOC length:4];
+    NSMutableData *out = [NSMutableData dataWithBytes:src.bytes length:hdr];
+    [out appendData:body];
+    uint32_t total = OSSwapHostToLittleInt32((uint32_t)out.length);
+    [out replaceBytesInRange:NSMakeRange(4, 4) withBytes:&total length:4];
+    return out;
+}
+
+// What the daemon is sent: folder requests without extensions
+// (WQHotdogKeepExtensions=1 keeps them, for tests); iOS 16.4.1, 17.3.1 and
+// 18.5 leak every one they get. The startup probe (a bookmark of our tmp)
+// keeps its own on every version: on 17.3.1 siriactionsd reads through it
+// and refuses without ("deny(1) file-read-data .../tmp", EPERM), and an
+// EPERM here must only ever mean a stuck service. One per launch.
+static __attribute__((unused)) NSData *wq_hd_outgoing_bookmark(NSData *bm, BOOL probe)
+{
+    static BOOL keep;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        keep = [NSUserDefaults.standardUserDefaults boolForKey:@"WQHotdogKeepExtensions"];
+    });
+    if (keep || probe) return bm;
+    NSData *stripped = wq_bm_without_extensions(bm);
+    static dispatch_once_t logged;
+    if (stripped.length != bm.length)
+        dispatch_once(&logged, ^{ wq_log(@"hotdog: sending bookmarks without their sandbox extension (%lu -> %lu bytes), so siriactionsd has none to leak", (unsigned long)bm.length, (unsigned long)stripped.length); });
+    return stripped;
 }
 
 #pragma mark - the carrier bookmark
@@ -692,6 +889,7 @@ static void wq_hd_install_carrier(NSData *bm, NSString *blob)
     gCarrierBM = bm;
     gCarrierBlob = blob;
     gHDCarrierSearched = YES;
+    gHDCarrierSearchFailed = NO;
     [NSUserDefaults.standardUserDefaults setObject:bm forKey:kWQHotdogCarrierPref];
     [lock unlock];
     wq_hd_clear_failures();
@@ -701,7 +899,33 @@ static void wq_hd_install_carrier(NSData *bm, NSString *blob)
 // the automatic sources above. Unlike dispatch_once, this cache can be
 // replaced after a successful picker result even when the first lookup failed.
 #if TARGET_OS_IPHONE && !TARGET_OS_SIMULATOR
+static BOOL wq_hd_carrier_search(NSData **outBM, NSString **outBlob);
+
+// One search at a time, and whoever arrives during it waits for its result.
+// Before, a second caller saw "searched a moment ago" and was told there is
+// no carrier while the first was still finding one: at first launch that
+// left the app lists empty.
 static BOOL wq_hd_carrier(NSData **outBM, NSString **outBlob)
+{
+    NSRecursiveLock *lock = wq_hd_lock();
+    [lock lock];
+    BOOL cached = gCarrierBM.length && gCarrierBlob.length;
+    if (cached) {
+        if (outBM) *outBM = gCarrierBM;
+        if (outBlob) *outBlob = gCarrierBlob;
+    }
+    [lock unlock];
+    if (cached) return YES;
+    static NSRecursiveLock *searching;   // recursive: a search that asks again gets "searched a moment ago"
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ searching = [NSRecursiveLock new]; });
+    [searching lock];
+    BOOL ok = wq_hd_carrier_search(outBM, outBlob);
+    [searching unlock];
+    return ok;
+}
+
+static BOOL wq_hd_carrier_search(NSData **outBM, NSString **outBlob)
 {
     NSRecursiveLock *lock = wq_hd_lock();
     [lock lock];
@@ -733,8 +957,11 @@ static BOOL wq_hd_carrier(NSData **outBM, NSString **outBlob)
         }
     }
     BOOL ok = bm.length && blob.length;
+    [lock lock];
+    gHDCarrierSearchFailed = !ok;
+    [lock unlock];
     if (!ok) {
-        NSString *reason = @"no FileProvider carrier; choose a folder under On My iPhone in hotd0g Local Setup";
+        NSString *reason = WQLocalized(@"no FileProvider carrier; choose a folder under On My iPhone in hotd0g Local Setup");
         wq_log(@"hotdog: %@", reason);
         wq_hd_set_status(reason);
     } else if (outBM && outBlob) {
@@ -757,7 +984,7 @@ BOOL wq_hotdog_set_carrier_url(NSURL *url)
     return YES;
 }
 
-BOOL wq_hotdog_has_carrier(void)
+static BOOL wq_hd_carrier_validated(void)
 {
     NSRecursiveLock *lock = wq_hd_lock();
     [lock lock];
@@ -780,8 +1007,24 @@ BOOL wq_hotdog_has_carrier(void)
     NSData *cloudBM = nil;
     if (wq_hd_bookmark_for([docs stringByAppendingPathComponent:@"com~apple~CloudDocs"], &cloudBM, NULL) &&
         wq_hd_carrier_from_bookmark(cloudBM, NULL, NULL)) return YES;
-    if ([[NSFileManager.defaultManager contentsOfDirectoryAtPath:docs error:NULL] count]) return YES;
     return NO;
+}
+
+WQHotdogCarrierState wq_hotdog_carrier_state(void)
+{
+    if (wq_hd_carrier_validated()) return WQHotdogCarrierReady;
+    NSRecursiveLock *lock = wq_hd_lock();
+    [lock lock];
+    BOOL searchFailed = gHDCarrierSearchFailed;
+    [lock unlock];
+    NSString *docs = [kLibraryRoot stringByAppendingPathComponent:@"Mobile Documents"];
+    BOOL entries = !searchFailed && [[NSFileManager.defaultManager contentsOfDirectoryAtPath:docs error:NULL] count] > 0;
+    return WQHotdogCarrierStateFrom(NO, searchFailed, entries);
+}
+
+BOOL wq_hotdog_has_carrier(void)
+{
+    return wq_hotdog_carrier_state() == WQHotdogCarrierReady;
 }
 
 void wq_hotdog_reset(void)
@@ -796,9 +1039,16 @@ void wq_hotdog_reset(void)
     gCarrierBM = nil;
     gCarrierBlob = nil;
     gHDCarrierSearched = NO;
+    gHDCarrierSearchFailed = NO;
     [gHDFailedPaths removeAllObjects];
     gHDStatus = @"reset; not probed yet";
+    // A probe running now must not publish into the reset state, and the
+    // live connection is closed rather than left to linger.
+    gHDConnectGeneration++;
+    gHDLastConnectDetail = nil;
+    id old = wq_hd_take_connection();
     [lock unlock];
+    wq_hd_close_connection(old);
 }
 
 #pragma mark - connection
@@ -894,6 +1144,15 @@ static NSString *wq_hd_identity_check(void)
         return WQLocalizedFormat(@"The Siri Shortcuts service, which hotd0g goes through, only answers installed apps. Signulous signed WQ Files as \"%@\" but installed it as \"%@\". Sign it again in Signulous with Match provisioning identifier turned on (iOS installs it as a new app, so export your backups first).", seen, installed);
     if (installed.length && ![seen isEqualToString:installed])
         return WQLocalizedFormat(@"The Siri Shortcuts service, which hotd0g goes through, only answers installed apps. It identifies WQ Files by its signature as \"%@\", but WQ Files is installed as \"%@\". Sign WQ Files again so that the application-identifier matches the bundle ID (some signers change one but not the other).", seen, installed);
+    // iOS 16 and 17 need the entitlement (iPadOS 17.7.11 cut off an install
+    // without one and answered the .tipa); iOS 27.0.1 falls back to the
+    // signing identifier; 18 and 26 are untested, and TrollStore Lite runs
+    // there too. This only runs once the service has cut WQ Files off, and
+    // then an install without the entitlement is best fixed with the .tipa
+    // on any version (TrollStore keeps the IPA's entitlements, and the
+    // release IPA has none: entitlements.plist stays portable).
+    if (!appID.length)
+        return WQLocalized(@"The Siri Shortcuts service, which hotd0g goes through, cut WQ Files off, and this install's signature has no application-identifier, which the service needs at least on iOS 16 and 17 (TrollStore keeps the IPA's own entitlements, and WQFiles.ipa has none). Install WQFiles-trollstore.tipa from the release with TrollStore; your data stays.");
     if (record == 0)
         return WQLocalizedFormat(@"The Siri Shortcuts service, which hotd0g goes through, only answers apps iOS has registered, and iOS has no record of WQ Files (%@) yet. Restart the device; on a jailbroken device, uicache registers it too.", seen);
     return nil;
@@ -928,6 +1187,19 @@ static int wq_hd_mach_lookup_status(void)
 
 static id<WQHDVoiceShortcuts> gProxy;
 static id gConnection;
+
+static id wq_hd_take_connection(void)
+{
+    id old = gConnection;
+    gConnection = nil;
+    gProxy = nil;
+    return old;
+}
+
+static void wq_hd_close_connection(id connection)
+{
+    if (connection) [(id<WQHDXPCConnection>)connection invalidate];
+}
 
 static BOOL wq_hd_resolve_bookmark(NSData *bm, NSString **outURL, NSData **outScope,
                                    NSTimeInterval timeout, NSString **outError);
@@ -994,7 +1266,7 @@ static BOOL wq_hd_probe_connection(BOOL useLocalProtocol, NSData *selfBM,
         dispatch_semaphore_signal(sem);
     }];
     @try {
-        [proxy resolveBookmarkData:selfBM completion:^(FPSandboxingURLWrapper *__unused wrapper, NSData *__unused reply, NSError *error) {
+        [proxy resolveBookmarkData:wq_hd_outgoing_bookmark(selfBM, YES) completion:^(FPSandboxingURLWrapper *__unused wrapper, NSData *__unused reply, NSError *error) {
             replied = YES;
             if (error && !xpcError) xpcError = error;
             dispatch_semaphore_signal(sem);
@@ -1024,21 +1296,35 @@ static BOOL wq_hd_probe_connection(BOOL useLocalProtocol, NSData *selfBM,
 // delay (a cold siriactionsd) and once more with the local protocol (the real
 // protocol can be absent on some releases). The result is remembered, so a
 // broken signature does not make every grant wait five seconds.
+static BOOL wq_hd_connect_attempt(NSString **outError);
+
 static BOOL wq_hd_connect(NSString **outError)
 {
-    NSRecursiveLock *lock = wq_hd_lock();
-    [lock lock];
-    if (gHDConnected && gConnection && gProxy) {
+    __block NSString *error = nil;
+    BOOL ok = wq_hd_connect_single(^int {
+        NSRecursiveLock *lock = wq_hd_lock();
+        [lock lock];
+        int known = -1;
+        if (gHDConnected && gConnection && gProxy) {
+            known = 1;
+        } else if (gHDLastConnectFailure && CFAbsoluteTimeGetCurrent() - gHDLastConnectFailure < kWQHDConnectRetry) {
+            known = 0;
+            error = gHDLastConnectDetail;
+        }
         [lock unlock];
-        return YES;
-    }
-    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
-    if (gHDLastConnectFailure && now - gHDLastConnectFailure < kWQHDConnectRetry) {
-        [lock unlock];
-        return NO;
-    }
-    [lock unlock];
+        return known;
+    }, ^BOOL {
+        return wq_hd_connect_attempt(&error);
+    });
+    if (!ok && outError) *outError = error ?: @"VoiceShortcuts XPC unavailable";
+    return ok;
+}
 
+// One attempt; only wq_hd_connect runs it, and never two at once.
+static BOOL wq_hd_connect_attempt(NSString **outError)
+{
+    NSRecursiveLock *lock = wq_hd_lock();
+    uint64_t generation = wq_hd_generation();
     wq_hd_load_frameworks();
     NSString *tmp = NSTemporaryDirectory() ?: NSHomeDirectory();
     NSData *selfBM = nil;
@@ -1055,7 +1341,9 @@ static BOOL wq_hd_connect(NSString **outError)
     NSString *error = nil;
     NSInteger code = 0;
     BOOL ok = wq_hd_probe_connection(NO, selfBM, &conn, &proxy, &error, &code);
-    if (!ok) {
+    // A service that didn't answer within the wait won't in the next two
+    // either: one wait instead of three for everyone queued behind this.
+    if (!ok && code != -1001) {
         // A cold siriactionsd can interrupt the first connection (4097).
         usleep(code == 4097 ? 150000 : 300000);
         ok = wq_hd_probe_connection(NO, selfBM, &conn, &proxy, &error, &code);
@@ -1088,22 +1376,42 @@ static BOOL wq_hd_connect(NSString **outError)
         wq_hd_set_status([@"connection failed: " stringByAppendingString:detail]);
         if (outError) *outError = detail;
         [lock lock];
-        gHDLastConnectFailure = CFAbsoluteTimeGetCurrent();
-        gHDConnected = NO;
-        gHDServiceRefused = refused;
-        gHDIdentityProblem = identity;
+        if (gHDConnectGeneration == generation) {
+            gHDLastConnectFailure = CFAbsoluteTimeGetCurrent();
+            gHDLastConnectDetail = detail;
+            gHDConnected = NO;
+            gHDServiceRefused = refused;
+            gHDIdentityProblem = identity;
+        }
         [lock unlock];
         return NO;
     }
 
     [lock lock];
-    gConnection = conn;
-    gProxy = proxy;
-    gHDServiceRefused = NO;
-    gHDIdentityProblem = nil;
-    gHDConnected = YES;
-    gHDLastConnectFailure = 0;
+    BOOL current = gHDConnectGeneration == generation;
+    id replaced = nil;
+    if (current) {
+        if (gConnection != conn) replaced = gConnection;
+        gConnection = conn;
+        gProxy = proxy;
+        gHDServiceRefused = NO;
+        gHDIdentityProblem = nil;
+        gHDConnected = YES;
+        gHDLastConnectFailure = 0;
+        gHDLastConnectDetail = nil;
+    }
     [lock unlock];
+    if (!current) {
+        // hotd0g was reset while this probe ran (the Access Route changed):
+        // its connection belongs to the old state.
+        wq_hd_close_connection(conn);
+        wq_log(@"hotdog: reset during the connection attempt; its connection was closed");
+        if (outError) *outError = @"hotd0g was reset during the connection attempt";
+        return NO;
+    }
+    // A connection left from before (gHDConnected was already NO) is closed
+    // instead of staying open beside the new one.
+    wq_hd_close_connection(replaced);
     wq_log(@"hotdog: connected to VoiceShortcuts");
     // Once, for comparison with Logs where the service cuts WQ Files off.
     static dispatch_once_t identityLogged;
@@ -1147,20 +1455,30 @@ static BOOL wq_hd_resolve_bookmark(NSData *bm, NSString **outPath, NSData **outS
         dispatch_semaphore_signal(sem);
     }];
     @try {
-        [proxy resolveBookmarkData:bm completion:^(FPSandboxingURLWrapper *wrapper, NSData *__unused reply, NSError *error) {
+        [proxy resolveBookmarkData:wq_hd_outgoing_bookmark(bm, NO) completion:^(FPSandboxingURLWrapper *wrapper, NSData *__unused reply, NSError *error) {
             id w = (id)wrapper;
             if (w) {
+                // Types are checked: the reply comes from another process.
+                // The token and the path first, each optional key on its own:
+                // iOS 15's wrapper has no promiseScope or original document,
+                // and reading them in one statement threw away the token too
+                // (every folder refused on iPadOS 15.8.8).
                 @try {
-                    // Types are checked: the reply comes from another process.
-                    id s = [w valueForKey:@"scope"], u = [w valueForKey:@"url"], p = [w valueForKey:@"promiseScope"];
-                    id o = [[w valueForKey:@"originalDocumentURLWrapper"] valueForKey:@"scope"];
-                    if ([s isKindOfClass:NSData.class]) scope = s;
+                    id t = [w valueForKey:@"scope"];
+                    if ([t isKindOfClass:NSData.class]) scope = t;
+                    id u = [w valueForKey:@"url"];
                     if ([u isKindOfClass:NSURL.class]) path = [u path];
-                    if ([p isKindOfClass:NSData.class]) promiseScope = p;
-                    if ([o isKindOfClass:NSData.class]) originalScope = o;
                 } @catch (NSException *ex) {
                     kvcError = ex.reason;
                 }
+                @try {
+                    id p = [w valueForKey:@"promiseScope"];
+                    if ([p isKindOfClass:NSData.class]) promiseScope = p;
+                } @catch (NSException *__unused ex) {}
+                @try {
+                    id o = [[w valueForKey:@"originalDocumentURLWrapper"] valueForKey:@"scope"];
+                    if ([o isKindOfClass:NSData.class]) originalScope = o;
+                } @catch (NSException *__unused ex) {}
             }
             if (error) resolveError = error;
             dispatch_semaphore_signal(sem);
@@ -1179,19 +1497,25 @@ static BOOL wq_hd_resolve_bookmark(NSData *bm, NSString **outPath, NSData **outS
             : [NSString stringWithFormat:@"%@ %ld", connectionError.domain, (long)connectionError.code];
         wq_log(@"hotdog: resolveBookmarkData failed (%@); dropping the connection", reason);
         [lock lock];
-        if ((id)gConnection == (id)connection) {
+        // Only the connection in use says something about the route. One
+        // that a reset or a newer connection has replaced fails here because
+        // it was closed: stamping that as a fresh failure made the new
+        // connection count as lost, and every grant fail for the retry delay.
+        BOOL current = (id)gConnection == (id)connection;
+        if (current) {
             gProxy = nil;
             gConnection = nil;
+            gHDConnected = NO;
+            gHDLastConnectFailure = CFAbsoluteTimeGetCurrent();
+            gHDLastConnectDetail = [@"connection lost: " stringByAppendingString:reason];
+            // 4097: the connection was cut off, i.e. the service isn't running.
+            // A timeout alone doesn't say that; the next connection test decides.
+            if ([connectionError.domain isEqualToString:NSCocoaErrorDomain] && connectionError.code == 4097)
+                gHDServiceRefused = YES;
         }
-        gHDConnected = NO;
-        gHDLastConnectFailure = CFAbsoluteTimeGetCurrent();
-        // 4097: the connection was cut off, i.e. the service isn't running.
-        // A timeout alone doesn't say that; the next connection test decides.
-        if ([connectionError.domain isEqualToString:NSCocoaErrorDomain] && connectionError.code == 4097)
-            gHDServiceRefused = YES;
         [lock unlock];
         [connection invalidate];
-        wq_hd_set_status([@"connection lost: " stringByAppendingString:reason]);
+        if (current) wq_hd_set_status([@"connection lost: " stringByAppendingString:reason]);
         if (outError) *outError = timedOut ? @"resolveBookmarkData got no reply" : reason;
         return NO;
     }
@@ -1384,13 +1708,21 @@ static int64_t wq_hd_try_fid(NSString *canonical, NSString **outError)
     if (!wq_hd_openable(canonical)) {
         if (outError) *outError = [NSString stringWithFormat:@"fid=%llu token didn't open the path", ino];
         wq_hd_release(handle);
+        // The remembered number may belong to a folder that was since
+        // removed and made again: forget it, so the next try looks it up
+        // instead of failing the same way until the app is restarted.
+        NSRecursiveLock *lock = wq_hd_lock();
+        [lock lock];
+        [gHDKnownInodes removeObjectForKey:canonical];
+        [lock unlock];
         return -5;
     }
     return handle;
 }
 
 // The daemon can resolve a plain bookmark of a path it can reach even when we
-// cannot make a FileProvider identifier for it.
+// cannot make a FileProvider identifier for it. On iOS 15-17 this needs no
+// carrier at all; from iOS 18 it is refused for the container paths.
 static int64_t wq_hd_try_plain(NSString *canonical, NSString **outError)
 {
     NSData *bm = nil;
@@ -1463,6 +1795,11 @@ WQHotdogServiceState wq_hotdog_probe_service(NSTimeInterval *seconds, NSString *
     return WQHotdogServiceUnknown;
 }
 
+BOOL wq_hotdog_plain_bookmark_available(void)
+{
+    return WQHotdogPlainBookmarkAvailableForVersion(NSProcessInfo.processInfo.operatingSystemVersion.majorVersion);
+}
+
 BOOL wq_hotdog_available(void)
 {
     NSRecursiveLock *lock = wq_hd_lock();
@@ -1488,7 +1825,7 @@ int64_t wq_hotdog_token(NSString *path)
         return -2;
     }
     // The forged routes (Photos "../", LocalStorage fid=) need a carrier. The
-    // plain bookmark doesn't: on iOS 16/17 the daemon resolves it with no
+    // plain bookmark doesn't: on iOS 15/16/17 the daemon resolves it with no
     // carrier at all, so it is always tried. Without a carrier, skip the
     // forged routes instead of failing each one per folder (a device log on
     // iOS 27.0.1 showed 1,154 such failures with Prefer hotd0g).
@@ -1500,6 +1837,21 @@ int64_t wq_hotdog_token(NSString *path)
         photosError = fidError = @"no carrier";
     }
     if (handle < 0) handle = wq_hd_try_plain(canonical, &plainError);
+    // iOS 27.2 refuses the grant for some folders in Library (Caches,
+    // Preferences) while the grant for Library itself still covers them: on
+    // 27.2.1 both list, and their files open for writing except a few iOS
+    // blocks one by one (com.apple.springboard.plist). The caller checks the
+    // handle really opens the target (wq_grant_opens), so a Library grant that
+    // doesn't reach it is released again.
+    if (handle < 0 && carrier && wq_hd_under(canonical, kLibraryRoot) && ![canonical isEqualToString:kLibraryRoot]) {
+        NSString *libraryError = nil;
+        handle = wq_hd_try_photos(kLibraryRoot, &libraryError);
+        if (handle < 0) handle = wq_hd_try_fid(kLibraryRoot, &libraryError);
+        static dispatch_once_t announced;
+        if (handle >= 0) dispatch_once(&announced, ^{
+            wq_log(@"hotdog: %@ refused its own grant; using the grant for Library instead", canonical);
+        });
+    }
 
     if (handle >= 0) {
         wq_hd_set_status([NSString stringWithFormat:@"active (%@)", canonical.lastPathComponent ?: canonical]);
@@ -1527,7 +1879,7 @@ int64_t wq_hotdog_token(NSString *path)
         [lock lock];
         NSUInteger count = ++failedWithoutCarrier;
         [lock unlock];
-        wq_hd_set_status(@"no FileProvider carrier, and the plain bookmark route is refused on this iOS version; choose a folder under On My iPhone in hotd0g Local Setup");
+        wq_hd_set_status(WQLocalized(@"no FileProvider carrier, and the plain bookmark route is refused on this iOS version; choose a folder under On My iPhone in hotd0g Local Setup"));
         if (count == 1) wq_log(@"hotdog: %@", detail);
         else if (count % 500 == 0) wq_log(@"hotdog: %lu grants failed without a carrier (latest %@)", (unsigned long)count, canonical);
         return -4;
@@ -1549,21 +1901,31 @@ NSArray<NSString *> *wq_hotdog_list_dir(NSString *path)
         dir = opendir(canonical.fileSystemRepresentation);
         if (!dir) { wq_hd_release(handle); return nil; }
     }
-    NSMutableArray<NSString *> *names = [NSMutableArray array];
-    struct dirent *entry;
-    while ((entry = readdir(dir))) {
-        if (!strcmp(entry->d_name, ".") || !strcmp(entry->d_name, "..")) continue;
-        NSString *name = [NSString stringWithUTF8String:entry->d_name];
-        if (name.length) [names addObject:name];
-    }
+    NSUInteger skipped = 0;
+    int readError = 0;
+    NSArray<NSString *> *names = wq_hd_read_names(dir, &skipped, &readError);
     closedir(dir);
     if (handle >= 0) wq_hd_release(handle);
+    if (skipped) wq_log(@"hotdog: %lu name(s) in %@ aren't valid UTF-8 and are not listed", (unsigned long)skipped, canonical);
+    if (readError) {
+        // A partial listing would look complete: report it as failed.
+        wq_log(@"hotdog: listing %@ stopped: %s", canonical, strerror(readError));
+        return nil;
+    }
     return wq_hd_child_paths(canonical, names);
 }
 
 #else   // macOS / simulator: the regression fixtures only exercise the blob code.
 
+static id wq_hd_take_connection(void) { return nil; }
+static void wq_hd_close_connection(id connection) { (void)connection; }
+
 BOOL wq_hotdog_entitled(void) { return NO; }
+
+BOOL wq_hotdog_plain_bookmark_available(void)
+{
+    return WQHotdogPlainBookmarkAvailableForVersion(NSProcessInfo.processInfo.operatingSystemVersion.majorVersion);
+}
 
 BOOL wq_hotdog_available(void) { return NO; }
 BOOL wq_hotdog_service_refused(void) { return gHDServiceRefused; }
